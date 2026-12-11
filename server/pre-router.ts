@@ -1,0 +1,635 @@
+import { appendFileSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import type { ChatType, IncomingMessage, LarkInboxSettings } from "../shared/contracts";
+
+export type PreRouterAction =
+  | "ignore"
+  | "cancel_inflight_and_ignore"
+  | "route_default"
+  | "route_to_agent";
+
+export type PreRouterConfidence = "high" | "medium" | "low";
+
+export interface PreRouterCandidateSession {
+  agentId: string;
+  kind: "default_chat" | "outbound_inquiry" | "active_workspace";
+  title: string;
+  summary: string;
+}
+
+export interface PreRouterContextMessage {
+  msgId?: string;
+  anchor?: string;
+  senderName: string;
+  direction: "in" | "out";
+  content: string;
+  createTime: number;
+}
+
+export interface PreRouterQuotedMessage {
+  msgId: string;
+  senderName: string;
+  content: string;
+}
+
+export interface PreRouterInput {
+  chatId: string;
+  chatName: string;
+  chatType: ChatType;
+  anchor: string;
+  followUpReason: string | null;
+  incomingMessages: IncomingMessage[];
+  quotedMessages?: PreRouterQuotedMessage[];
+  recentTimeline: PreRouterContextMessage[];
+  chatHistoryBrief?: string;
+  inflightDraft: {
+    draftId: string;
+    status: "processing" | "pending";
+    agentId: string;
+    summary: string;
+  } | null;
+  candidates: PreRouterCandidateSession[];
+}
+
+export interface PreRouterToolHandlers {
+  readMoreMessages?: (args: { limit?: number; beforeCreateTime?: number }) => Promise<string> | string;
+  readMessageById?: (args: { msgId: string }) => Promise<string> | string;
+  listActiveSessions?: (args: { query?: string }) => Promise<{ text: string; agentIds?: string[] }> | { text: string; agentIds?: string[] };
+  readSessionBrief?: (args: { agentId: string }) => Promise<string> | string;
+}
+
+export interface PreRouterUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}
+
+export interface PreRouterDecision {
+  ok: boolean;
+  action: PreRouterAction;
+  targetAgentId: string | null;
+  confidence: PreRouterConfidence;
+  reason: string;
+  usage: PreRouterUsage;
+  toolCalls: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface PreRouterUsageRecord {
+  ts: number;
+  chatId: string;
+  chatName: string;
+  model: string;
+  mode: "shadow" | "active";
+  action: PreRouterAction;
+  confidence: PreRouterConfidence;
+  targetAgentId: string | null;
+  applied: boolean;
+  reason: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  toolCalls?: number;
+  latencyMs: number;
+}
+
+const MAX_PRE_ROUTER_TOOL_ROUNDS = 3;
+const MAX_TOOL_OUTPUT_CHARS = 2400;
+
+export function appendRouterUsageRecord(logPath: string, record: PreRouterUsageRecord): void {
+  if (!logPath) return;
+  try {
+    mkdirSync(path.dirname(logPath), { recursive: true });
+    appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8");
+  } catch {
+    // non-fatal telemetry write
+  }
+}
+
+function truncateText(text: string, maxLen: number): string {
+  const cleaned = (text || "").replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen)}…`;
+}
+
+interface OpenAiToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+function buildAvailableToolDefinitions(handlers?: PreRouterToolHandlers): OpenAiToolDefinition[] {
+  if (!handlers) return [];
+  const defs: OpenAiToolDefinition[] = [];
+  if (handlers.readMoreMessages) {
+    defs.push({
+      type: "function",
+      function: {
+        name: "read_more_messages",
+        description:
+          "在当前群/私聊上下文不足以判断前因后果时，按需拉取更早的聊天记录（只读，最多 25 条）。",
+        parameters: {
+          type: "object",
+          properties: {
+            limit: { type: "integer", description: "拉取条数，默认 15，最大 25" },
+            beforeCreateTime: {
+              type: "integer",
+              description: "可选，Unix 秒级时间戳，拉取早于该时间的消息",
+            },
+          },
+        },
+      },
+    });
+  }
+  if (handlers.readMessageById) {
+    defs.push({
+      type: "function",
+      function: {
+        name: "read_message_by_id",
+        description: "按 msgId 查询某条特定消息原文（如被引用的历史消息）。",
+        parameters: {
+          type: "object",
+          properties: {
+            msgId: { type: "string", description: "飞书消息 msg_id" },
+          },
+          required: ["msgId"],
+        },
+      },
+    });
+  }
+  if (handlers.listActiveSessions) {
+    defs.push({
+      type: "function",
+      function: {
+        name: "list_active_sessions",
+        description:
+          "按关键词查询当前活跃的前台工作会话与跨会话主动提问，确认这条飞书消息是否应路由到某个特定工作会话。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "可选关键词（项目名/需求名/人名）" },
+          },
+        },
+      },
+    });
+  }
+  if (handlers.readSessionBrief) {
+    defs.push({
+      type: "function",
+      function: {
+        name: "read_session_brief",
+        description: "读取指定候选 agentId 的近期对话简报，确认它正在处理的具体事项是否与本条飞书消息匹配。",
+        parameters: {
+          type: "object",
+          properties: {
+            agentId: { type: "string", description: "候选会话的 agentId" },
+          },
+          required: ["agentId"],
+        },
+      },
+    });
+  }
+  return defs;
+}
+
+type ChatMessage =
+  | { role: "system" | "user"; content: string }
+  | {
+      role: "assistant";
+      content: string | null;
+      tool_calls?: Array<{
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string };
+      }>;
+    }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+export function buildPreRouterMessages(
+  input: PreRouterInput,
+  hasTools = false,
+): Array<{ role: "system" | "user"; content: string }> {
+  const toolHint = hasTools
+    ? `\n- **按需使用只读工具**：如果已有信息已足够明确（例如明显寒暄或明确问答），请直接输出最终 JSON，不要多余调用工具；如果前文不全、提到“昨天说的/上面那个”或不确定该路由到哪个工作会话，可主动调用提供的只读工具补充证据（最多 1～2 次），再输出最终 JSON。`
+    : "";
+
+  const system = `你是飞书消息前置路由与筛选器（Pre-Router）。你只负责快速判断：
+1. 这批新消息是否需要唤醒昂贵的主 AI 助手来查资料/起草回复；
+2. 如果当前已有后台助手正在处理（inflight），新消息是否表明已不需要回复（例如对方说“没事了/已解决/不用了”或群里别人已经替主人完整答完），从而可以立即取消正在跑的后台助手；
+3. 如果需要回复，应该交给默认飞书助手（route_default），还是准确路由到候选列表中的某个特定工作会话（route_to_agent，例如跨会话主动提问回流或明确对应某个正在开发的前台工作会话）。
+
+严格遵守以下判断原则：
+- **宁可放行（route_default），不要误杀重要私聊或直接 @主人的实质问题**。
+- **主人已亲自回复**：仔细核对「最近上下文（按时间顺序）」的时间戳、话题与发送者。如果「我(主人)」在本次待判定新消息之后已经针对同一问题/同一话题亲自回复过，应直接选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
+- 仅当你非常确定消息是纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”）、纯表情/点赞、群里别人在互聊与主人无关、群里其他人已经完整解答完毕、或主人已亲自回复过时，才选 \`ignore\`（或已有 inflight 时选 \`cancel_inflight_and_ignore\`）。
+- 只有当消息内容与候选列表中某个 \`outbound_inquiry\` 或 \`active_workspace\` 明确高度相关时，才选 \`route_to_agent\`，且 \`targetAgentId\` 必须严格取自候选列表（或工具返回）的 \`agentId\`。
+- 若不确定，一律返回 \`route_default\` 且 \`confidence: "low"\` 或 \`"medium"\`。${toolHint}
+
+当你得出最终结论时，必须只输出一个合法 JSON 对象，不要包含 Markdown 代码块或任何多余文字，格式如下：
+{"action":"ignore|cancel_inflight_and_ignore|route_default|route_to_agent","targetAgentId":null,"confidence":"high|medium|low","reason":"不超过30字的中文理由"}`;
+
+  const lines: string[] = [];
+  lines.push(
+    `会话: ${input.chatName || input.chatId} (chatId=${input.chatId}, type=${input.chatType}${input.anchor ? `, anchor=${input.anchor}` : ""})`,
+  );
+  if (input.followUpReason) {
+    lines.push(`触发原因: 群聊续聊 (${input.followUpReason}，未直接 @主人)`);
+  }
+
+  if (input.chatHistoryBrief?.trim()) {
+    lines.push(`当前会话近期主题摘要: ${truncateText(input.chatHistoryBrief, 220)}`);
+  }
+
+  if (input.inflightDraft) {
+    lines.push(
+      `当前进行中草稿: status=${input.inflightDraft.status}, agentId=${input.inflightDraft.agentId || "none"}, 摘要=${truncateText(input.inflightDraft.summary, 140)}`,
+    );
+  }
+
+  if (input.quotedMessages && input.quotedMessages.length > 0) {
+    lines.push("\n新消息引用的原消息:");
+    for (const q of input.quotedMessages) {
+      lines.push(`- [msgId=${q.msgId}] ${q.senderName || "对方"}: ${truncateText(q.content, 240)}`);
+    }
+  }
+
+  if (input.recentTimeline.length > 0) {
+    lines.push("\n最近上下文（按时间顺序）:");
+    for (const m of input.recentTimeline.slice(-10)) {
+      const who = m.direction === "out" ? "我(主人)" : m.senderName || "对方";
+      const meta = [
+        `ts=${m.createTime}`,
+        ...(m.msgId ? [`msgId=${m.msgId}`] : []),
+        ...(m.anchor ? [`anchor=${m.anchor}`] : []),
+      ].join(" ");
+      lines.push(`- [${meta}] ${who}: ${truncateText(m.content, 200)}`);
+    }
+  }
+
+  lines.push("\n本次待判定新消息:");
+  for (const m of input.incomingMessages) {
+    lines.push(
+      `- [msgId=${m.msgId}] ${m.senderName || m.senderId}${m.atMe ? " [@我]" : ""}: ${truncateText(m.content, 280)}`,
+    );
+  }
+
+  if (input.candidates.length > 0) {
+    lines.push("\n候选目标会话索引（仅当明确匹配时才使用 route_to_agent，可调用 read_session_brief 核实）:");
+    for (const c of input.candidates.slice(0, 12)) {
+      lines.push(
+        `- agentId=${c.agentId} | kind=${c.kind} | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 120)}`,
+      );
+    }
+  }
+
+  return [
+    { role: "system", content: system },
+    { role: "user", content: lines.join("\n") },
+  ];
+}
+
+export function parsePreRouterJson(
+  rawText: string,
+  validCandidateIds: ReadonlySet<string>,
+): {
+  ok: boolean;
+  action: PreRouterAction;
+  targetAgentId: string | null;
+  confidence: PreRouterConfidence;
+  reason: string;
+} {
+  const cleaned = (rawText || "").trim();
+  if (!cleaned) {
+    return { ok: false, action: "route_default", targetAgentId: null, confidence: "low", reason: "empty response" };
+  }
+
+  let jsonStr = cleaned;
+  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) {
+    jsonStr = fenced[1].trim();
+  } else {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      jsonStr = cleaned.slice(start, end + 1);
+    }
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+  } catch {
+    return { ok: false, action: "route_default", targetAgentId: null, confidence: "low", reason: "invalid json" };
+  }
+
+  const rawAction = typeof parsed.action === "string" ? parsed.action.trim() : "";
+  const validActions = new Set<PreRouterAction>([
+    "ignore",
+    "cancel_inflight_and_ignore",
+    "route_default",
+    "route_to_agent",
+  ]);
+  let action: PreRouterAction = validActions.has(rawAction as PreRouterAction)
+    ? (rawAction as PreRouterAction)
+    : "route_default";
+
+  const rawConf = typeof parsed.confidence === "string" ? parsed.confidence.trim().toLowerCase() : "low";
+  const confidence: PreRouterConfidence =
+    rawConf === "high" || rawConf === "medium" || rawConf === "low" ? rawConf : "low";
+
+  let targetAgentId =
+    typeof parsed.targetAgentId === "string" && parsed.targetAgentId.trim()
+      ? parsed.targetAgentId.trim()
+      : null;
+
+  if (action === "route_to_agent") {
+    if (!targetAgentId || !validCandidateIds.has(targetAgentId)) {
+      action = "route_default";
+      targetAgentId = null;
+    }
+  } else {
+    targetAgentId = null;
+  }
+
+  const reason =
+    typeof parsed.reason === "string" && parsed.reason.trim()
+      ? parsed.reason.trim().slice(0, 120)
+      : "未提供理由";
+
+  return { ok: true, action, targetAgentId, confidence, reason };
+}
+
+export function shouldApplyPreRouterDecision(
+  decision: Pick<PreRouterDecision, "ok" | "action" | "confidence" | "targetAgentId">,
+  options: { mode: "shadow" | "active"; isGroupFollowUp: boolean },
+): boolean {
+  if (!decision.ok || options.mode !== "active") return false;
+  if (decision.action === "route_default") return false;
+  if (decision.action === "cancel_inflight_and_ignore") {
+    return decision.confidence === "high";
+  }
+  if (decision.action === "route_to_agent") {
+    return decision.confidence === "high" && Boolean(decision.targetAgentId);
+  }
+  if (decision.action === "ignore") {
+    return decision.confidence === "high" || (options.isGroupFollowUp && decision.confidence === "medium");
+  }
+  return false;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+}>;
+
+interface CompletionToolCall {
+  id: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+interface CompletionResponse {
+  choices?: Array<{
+    finish_reason?: string;
+    message?: {
+      content?: string | null;
+      tool_calls?: CompletionToolCall[];
+    };
+  }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
+    cached_tokens?: number;
+  };
+}
+
+function accumulateUsage(total: PreRouterUsage, usage?: CompletionResponse["usage"]): void {
+  if (!usage) return;
+  const rawPrompt = usage.prompt_tokens ?? 0;
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0;
+  total.inputTokens += Math.max(0, rawPrompt - cached);
+  total.cachedInputTokens += cached;
+  total.outputTokens += usage.completion_tokens ?? 0;
+}
+
+async function executeRouterTool(
+  name: string,
+  rawArgs: string,
+  handlers: PreRouterToolHandlers | undefined,
+  validCandidateIds: Set<string>,
+): Promise<string> {
+  if (!handlers) return "tool unavailable";
+  let args: Record<string, unknown> = {};
+  if (rawArgs?.trim()) {
+    try {
+      args = JSON.parse(rawArgs) as Record<string, unknown>;
+    } catch {
+      return "invalid tool arguments JSON";
+    }
+  }
+  try {
+    if (name === "read_more_messages" && handlers.readMoreMessages) {
+      const limit = typeof args.limit === "number" ? Math.max(1, Math.min(25, Math.floor(args.limit))) : 15;
+      const beforeCreateTime =
+        typeof args.beforeCreateTime === "number" ? Math.floor(args.beforeCreateTime) : undefined;
+      const res = await handlers.readMoreMessages({ limit, beforeCreateTime });
+      return truncateText(res, MAX_TOOL_OUTPUT_CHARS);
+    }
+    if (name === "read_message_by_id" && handlers.readMessageById) {
+      const msgId = typeof args.msgId === "string" ? args.msgId.trim() : "";
+      if (!msgId) return "missing msgId";
+      const res = await handlers.readMessageById({ msgId });
+      return truncateText(res, MAX_TOOL_OUTPUT_CHARS);
+    }
+    if (name === "list_active_sessions" && handlers.listActiveSessions) {
+      const query = typeof args.query === "string" ? args.query.trim() : undefined;
+      const res = await handlers.listActiveSessions({ query });
+      for (const id of res.agentIds ?? []) {
+        if (id) validCandidateIds.add(id);
+      }
+      return truncateText(res.text, MAX_TOOL_OUTPUT_CHARS);
+    }
+    if (name === "read_session_brief" && handlers.readSessionBrief) {
+      const agentId = typeof args.agentId === "string" ? args.agentId.trim() : "";
+      if (!agentId) return "missing agentId";
+      const res = await handlers.readSessionBrief({ agentId });
+      return truncateText(res, MAX_TOOL_OUTPUT_CHARS);
+    }
+    return `unknown tool: ${name}`;
+  } catch (err) {
+    return `tool error: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+export async function runPreRouter(
+  input: PreRouterInput,
+  settings: Pick<
+    LarkInboxSettings,
+    "preRouterEndpoint" | "preRouterModel" | "preRouterApiKey" | "preRouterTimeoutMs"
+  >,
+  options: { fetchImpl?: FetchLike; toolHandlers?: PreRouterToolHandlers } = {},
+): Promise<PreRouterDecision> {
+  const startedAt = Date.now();
+  const baseUrl = (settings.preRouterEndpoint || "http://127.0.0.1:3425/v1").replace(/\/+$/, "");
+  const endpoint = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`;
+  const model = (settings.preRouterModel || "deepseek-chat").trim();
+  const totalTimeoutMs = Math.max(2000, Math.min(120_000, settings.preRouterTimeoutMs || 45_000));
+  const fetchFn: FetchLike = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+
+  const validCandidateIds = new Set(input.candidates.map((c) => c.agentId));
+  let toolDefs = buildAvailableToolDefinitions(options.toolHandlers);
+  const messages: ChatMessage[] = buildPreRouterMessages(input, toolDefs.length > 0);
+  const totalUsage: PreRouterUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  let toolCallsCount = 0;
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (settings.preRouterApiKey?.trim()) {
+    headers.Authorization = `Bearer ${settings.preRouterApiKey.trim()}`;
+  }
+
+  const callCompletion = async (allowTools: boolean): Promise<{ ok: boolean; status: number; rawBody: string }> => {
+    const remainingMs = Math.max(1200, totalTimeoutMs - (Date.now() - startedAt));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remainingMs);
+    try {
+      const payload: Record<string, unknown> = {
+        model,
+        messages,
+        temperature: 0,
+        max_tokens: 4096,
+      };
+      if (allowTools && toolDefs.length > 0) {
+        payload.tools = toolDefs;
+        payload.tool_choice = "auto";
+      }
+      const res = await fetchFn(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const rawBody = await res.text();
+      return { ok: res.ok, status: res.status, rawBody };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    for (let round = 0; round <= MAX_PRE_ROUTER_TOOL_ROUNDS; round += 1) {
+      const allowTools = toolDefs.length > 0 && round < MAX_PRE_ROUTER_TOOL_ROUNDS;
+      let resp = await callCompletion(allowTools);
+
+      // Graceful downgrade if endpoint does not support OpenAI tools parameter
+      if (!resp.ok && allowTools && (resp.status === 400 || resp.status === 422)) {
+        toolDefs = [];
+        resp = await callCompletion(false);
+      }
+
+      if (!resp.ok) {
+        return {
+          ok: false,
+          action: "route_default",
+          targetAgentId: null,
+          confidence: "low",
+          reason: `HTTP ${resp.status}`,
+          usage: totalUsage,
+          toolCalls: toolCallsCount,
+          latencyMs: Date.now() - startedAt,
+          error: resp.rawBody.slice(0, 200),
+        };
+      }
+
+      const data = JSON.parse(resp.rawBody) as CompletionResponse;
+      accumulateUsage(totalUsage, data.usage);
+
+      const choice = data.choices?.[0];
+      const assistantMsg = choice?.message;
+      const calls = assistantMsg?.tool_calls ?? [];
+
+      if (calls.length > 0 && allowTools && options.toolHandlers) {
+        messages.push({
+          role: "assistant",
+          content: assistantMsg?.content ?? null,
+          tool_calls: calls.map((c, idx) => ({
+            id: c.id || `call_${round}_${idx}`,
+            type: "function",
+            function: {
+              name: c.function?.name || "",
+              arguments: c.function?.arguments || "{}",
+            },
+          })),
+        });
+
+        for (let idx = 0; idx < calls.length; idx += 1) {
+          const call = calls[idx];
+          const callId = call.id || `call_${round}_${idx}`;
+          const fnName = call.function?.name || "";
+          const fnArgs = call.function?.arguments || "{}";
+          toolCallsCount += 1;
+          const toolResult = await executeRouterTool(fnName, fnArgs, options.toolHandlers, validCandidateIds);
+          messages.push({
+            role: "tool",
+            tool_call_id: callId,
+            content: toolResult,
+          });
+        }
+        continue;
+      }
+
+      const content = assistantMsg?.content ?? "";
+      const parsed = parsePreRouterJson(content, validCandidateIds);
+      return {
+        ...parsed,
+        usage: totalUsage,
+        toolCalls: toolCallsCount,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    return {
+      ok: false,
+      action: "route_default",
+      targetAgentId: null,
+      confidence: "low",
+      reason: "exceeded max tool rounds",
+      usage: totalUsage,
+      toolCalls: toolCallsCount,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const isAbort = err instanceof Error && (err.name === "AbortError" || /abort/i.test(err.message));
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      action: "route_default",
+      targetAgentId: null,
+      confidence: "low",
+      reason: isAbort
+        ? `router timeout after ${latencyMs}ms`
+        : `router request failed: ${detail.slice(0, 80)}`,
+      usage: totalUsage,
+      toolCalls: toolCallsCount,
+      latencyMs,
+      error: detail,
+    };
+  }
+}

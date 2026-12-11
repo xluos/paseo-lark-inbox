@@ -1,0 +1,1235 @@
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import type { ChatType } from "../shared/contracts";
+
+const CHAT_TYPE_MAP: Record<number, ChatType> = {
+  1: "p2p",
+  2: "group",
+  3: "topic_group",
+};
+
+const SYSTEM_SENDER_IDS = new Set(["1"]);
+
+export interface RawLarkMessage {
+  id: number;
+  msgId: string;
+  chatId: string;
+  chatName: string;
+  chatTypeNum: number;
+  chatType: ChatType;
+  scope: string;
+  anchor: string;
+  rootId: string;
+  parentId: string;
+  senderId: string;
+  senderName: string;
+  msgType: number;
+  msgTypeName: string;
+  content: string;
+  contentData: string;
+  position: number;
+  createTime: number;
+  direction: string;
+  atMe: boolean;
+  atMeDirect: boolean;
+  atAll: boolean;
+  mentionsOthers: boolean;
+}
+
+function openReadOnly(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  db.exec("PRAGMA query_only = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  return db;
+}
+
+const AT_ALL_TEXT_RE = /@所有人|(?:^|[^\w])@all(?=$|[^\w.])/i;
+
+export function hasAtAllText(content: string): boolean {
+  return AT_ALL_TEXT_RE.test(content || "");
+}
+
+export interface AtMentionResult {
+  atMeDirect: boolean;
+  atAll: boolean;
+  hasMentionMeta: boolean;
+}
+
+export function detectAtMention(
+  content: string,
+  contentDataRaw: string,
+  myNames: Set<string>,
+  myUserId: string,
+): AtMentionResult {
+  const text = content || "";
+  const atAllText = hasAtAllText(text);
+  if (!contentDataRaw) {
+    return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(contentDataRaw);
+  } catch {
+    return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+  }
+  if (!data || typeof data !== "object") {
+    return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+  }
+  const record = data as Record<string, unknown>;
+  const hasMyName = [...myNames].some((name) => Boolean(name) && text.includes(`@${name}`));
+
+  if ("at_me" in record) {
+    const flagged = Boolean(record.at_me);
+    if (!flagged) {
+      return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+    }
+    const atMeDirect = atAllText ? hasMyName : true;
+    return { atMeDirect, atAll: atAllText, hasMentionMeta: true };
+  }
+
+  const rt = (record.richText ?? record.richtext) as Record<string, unknown> | undefined;
+  if (!rt || typeof rt !== "object") {
+    return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+  }
+
+  const atIds = Array.isArray(rt.atIds) ? rt.atIds.map((x) => String(x)) : [];
+  const elements = (rt.elements as Record<string, unknown> | undefined)?.dictionary as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  const hasTag5 =
+    elements && typeof elements === "object"
+      ? Object.values(elements).some((v) => v && typeof v === "object" && v.tag === 5)
+      : false;
+
+  const hasMentionMeta = atIds.length > 0 || hasTag5;
+  if (!hasMentionMeta) {
+    return { atMeDirect: false, atAll: atAllText, hasMentionMeta: false };
+  }
+
+  const atMeDirect = (Boolean(myUserId) && atIds.includes(myUserId)) || hasMyName;
+  return { atMeDirect, atAll: atAllText, hasMentionMeta: true };
+}
+
+export function detectAtMe(
+  content: string,
+  contentDataRaw: string,
+  myNames: Set<string>,
+  myUserId: string,
+  options?: { ignoreAtAll?: boolean },
+): boolean {
+  const { atMeDirect, atAll, hasMentionMeta } = detectAtMention(
+    content,
+    contentDataRaw,
+    myNames,
+    myUserId,
+  );
+  if (atMeDirect) return true;
+  if (options?.ignoreAtAll) return false;
+  return hasMentionMeta && atAll;
+}
+
+export function queryLatestRow(
+  dbPath: string,
+): { id: number; msgId: string; createTime: number } | null {
+  if (!existsSync(dbPath)) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const row = db
+      .prepare("SELECT id, msg_id, create_time FROM messages ORDER BY id DESC LIMIT 1")
+      .get() as { id?: number; msg_id?: string; create_time?: number } | undefined;
+    if (!row) return { id: 0, msgId: "", createTime: 0 };
+    return {
+      id: Number(row.id ?? 0),
+      msgId: String(row.msg_id ?? ""),
+      createTime: Number(row.create_time ?? 0),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function queryMyNamesFromDb(dbPath: string, myUserId: string): string[] {
+  if (!myUserId || !existsSync(dbPath)) return [];
+  const db = openReadOnly(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        "SELECT DISTINCT sender_name FROM messages WHERE sender_id = ? AND sender_name != '' AND sender_name != '我' LIMIT 5",
+      )
+      .all(myUserId) as Array<{ sender_name?: string }>;
+    return rows.map((r) => String(r.sender_name ?? "").trim()).filter(Boolean);
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export interface NewRowsBatch {
+  rows: RawLarkMessage[];
+  agentSentIds: Set<string>;
+  nonSelfChats: Set<string>;
+}
+
+export function queryNewRows(
+  dbPath: string,
+  afterId: number,
+  myUserId: string,
+  myNames: Set<string>,
+  batchSize = 100,
+): NewRowsBatch {
+  if (!existsSync(dbPath)) {
+    return { rows: [], agentSentIds: new Set(), nonSelfChats: new Set() };
+  }
+
+  const db = openReadOnly(dbPath);
+  try {
+    const rawRows = db
+      .prepare(
+        `SELECT m.id, m.msg_id, m.chat_id, m.chat_name, m.chat_type, m.scope, m.anchor,
+                m.root_id, m.parent_id, m.sender_id, m.sender_name, m.msg_type,
+                m.msg_type_name, m.content, m.content_data, m.position, m.create_time,
+                m.direction, COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS resolved_chat_name
+         FROM messages m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE m.id > ?
+         ORDER BY m.id ASC
+         LIMIT ?`,
+      )
+      .all(afterId, batchSize) as Array<Record<string, unknown>>;
+
+    if (rawRows.length === 0) {
+      return { rows: [], agentSentIds: new Set(), nonSelfChats: new Set() };
+    }
+
+    const msgIds = rawRows.map((r) => String(r.msg_id ?? "")).filter(Boolean);
+    const agentSentIds = new Set<string>();
+    if (msgIds.length > 0) {
+      try {
+        const placeholders = msgIds.map(() => "?").join(",");
+        const sentRows = db
+          .prepare(`SELECT msg_id FROM agent_sent WHERE msg_id IN (${placeholders})`)
+          .all(...msgIds) as Array<{ msg_id?: string }>;
+        for (const r of sentRows) {
+          if (r.msg_id) agentSentIds.add(String(r.msg_id));
+        }
+      } catch {
+        // agent_sent table may not exist yet
+      }
+    }
+
+    const p2pOwnChats = new Set<string>();
+    for (const r of rawRows) {
+      const chatType = Number(r.chat_type ?? 0);
+      const senderId = String(r.sender_id ?? "");
+      const direction = String(r.direction ?? "in");
+      if (chatType === 1 && ((myUserId && senderId === myUserId) || direction === "out")) {
+        p2pOwnChats.add(String(r.chat_id ?? ""));
+      }
+    }
+
+    const nonSelfChats = new Set<string>();
+    if (p2pOwnChats.size > 0 && myUserId) {
+      const chatList = [...p2pOwnChats];
+      const chatPlaceholders = chatList.map(() => "?").join(",");
+      const sysList = [...SYSTEM_SENDER_IDS];
+      const sysPlaceholders = sysList.map(() => "?").join(",");
+      try {
+        const otherRows = db
+          .prepare(
+            `SELECT DISTINCT chat_id FROM messages
+             WHERE chat_id IN (${chatPlaceholders})
+               AND sender_id != '' AND sender_id != ?
+               AND sender_id NOT IN (${sysPlaceholders})
+               AND COALESCE(msg_type, 0) != 6`,
+          )
+          .all(...chatList, myUserId, ...sysList) as Array<{ chat_id?: string }>;
+        for (const r of otherRows) {
+          if (r.chat_id) nonSelfChats.add(String(r.chat_id));
+        }
+      } catch {
+        // Ignore fallback failure
+      }
+    }
+
+    const effectiveNames = new Set(myNames);
+    if (myUserId) {
+      for (const r of rawRows) {
+        if (String(r.sender_id ?? "") === myUserId) {
+          const sname = String(r.sender_name ?? "").trim();
+          if (sname && sname !== "我") effectiveNames.add(sname);
+        }
+      }
+    }
+
+    const rows: RawLarkMessage[] = rawRows.map((r) => {
+      const chatTypeNum = Number(r.chat_type ?? 0);
+      const content = String(r.content ?? "");
+      const contentData = String(r.content_data ?? "");
+      const chatName = String(r.resolved_chat_name || r.chat_name || "");
+      const mention = detectAtMention(content, contentData, effectiveNames, myUserId);
+      return {
+        id: Number(r.id ?? 0),
+        msgId: String(r.msg_id ?? ""),
+        chatId: String(r.chat_id ?? ""),
+        chatName,
+        chatTypeNum,
+        chatType: CHAT_TYPE_MAP[chatTypeNum] ?? "unknown",
+        scope: String(r.scope || "chat"),
+        anchor: String(r.anchor || ""),
+        rootId: String(r.root_id || ""),
+        parentId: String(r.parent_id || ""),
+        senderId: String(r.sender_id || ""),
+        senderName: String(r.sender_name || ""),
+        msgType: Number(r.msg_type ?? 0),
+        msgTypeName: String(r.msg_type_name || ""),
+        content,
+        contentData,
+        position: Number(r.position ?? 0),
+        createTime: Number(r.create_time ?? 0),
+        direction: String(r.direction || "in"),
+        atMe: mention.atMeDirect || (mention.hasMentionMeta && mention.atAll),
+        atMeDirect: mention.atMeDirect,
+        atAll: mention.atAll,
+        mentionsOthers: mention.hasMentionMeta && !mention.atMeDirect && !mention.atAll,
+      };
+    });
+
+    return { rows, agentSentIds, nonSelfChats };
+  } finally {
+    db.close();
+  }
+}
+
+export interface QuotedMessageSummary {
+  msgId: string;
+  senderId: string;
+  senderName: string;
+  direction: string;
+  content: string;
+  createTime: number;
+  anchor: string;
+  parentId?: string;
+}
+
+export function readMessageById(dbPath: string, msgId: string): QuotedMessageSummary | null {
+  if (!existsSync(dbPath) || !msgId.trim()) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    let r: Record<string, unknown> | undefined;
+    try {
+      r = db
+        .prepare(
+          `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id
+           FROM messages
+           WHERE msg_id = ?
+           LIMIT 1`,
+        )
+        .get(msgId.trim()) as Record<string, unknown> | undefined;
+    } catch {
+      r = db
+        .prepare(
+          `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
+           FROM messages
+           WHERE msg_id = ?
+           LIMIT 1`,
+        )
+        .get(msgId.trim()) as Record<string, unknown> | undefined;
+    }
+    if (!r) return null;
+    const parentId = typeof r.parent_id === "string" && r.parent_id.trim() ? r.parent_id.trim() : "";
+    return {
+      msgId: String(r.msg_id ?? ""),
+      senderId: String(r.sender_id ?? ""),
+      senderName: String(r.sender_name ?? ""),
+      direction: String(r.direction ?? "in"),
+      content: String(r.content ?? ""),
+      createTime: Number(r.create_time ?? 0),
+      anchor: String(r.anchor ?? ""),
+      ...(parentId ? { parentId } : {}),
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function readRecentMessages(
+  dbPath: string,
+  chatId: string,
+  limit = 20,
+  anchor?: string,
+): Array<{
+  msgId: string;
+  senderId: string;
+  senderName: string;
+  direction: string;
+  content: string;
+  createTime: number;
+  anchor: string;
+}> {
+  if (!existsSync(dbPath)) return [];
+  const capped = Math.max(1, Math.min(limit, 100));
+  const db = openReadOnly(dbPath);
+  try {
+    const sql = anchor
+      ? `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
+         FROM messages
+         WHERE chat_id = ? AND (anchor = ? OR msg_id = ?)
+         ORDER BY create_time DESC, id DESC
+         LIMIT ?`
+      : `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
+         FROM messages
+         WHERE chat_id = ?
+         ORDER BY create_time DESC, id DESC
+         LIMIT ?`;
+    const rows = (
+      anchor
+        ? db.prepare(sql).all(chatId, anchor, anchor, capped)
+        : db.prepare(sql).all(chatId, capped)
+    ) as Array<Record<string, unknown>>;
+
+    return rows.reverse().map((r) => ({
+      msgId: String(r.msg_id ?? ""),
+      senderId: String(r.sender_id ?? ""),
+      senderName: String(r.sender_name ?? ""),
+      direction: String(r.direction ?? "in"),
+      content: String(r.content ?? ""),
+      createTime: Number(r.create_time ?? 0),
+      anchor: String(r.anchor ?? ""),
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+export function readChatTimeline(
+  dbPath: string,
+  chatId: string,
+  options: {
+    limit?: number;
+    beforeCreateTime?: number;
+    beforeId?: number;
+    myUserId?: string;
+    myNames?: Set<string>;
+    ignoreAtAll?: boolean;
+  } = {},
+): {
+  hasMore: boolean;
+  messages: Array<{
+    id: number;
+    msgId: string;
+    senderId: string;
+    senderName: string;
+    direction: "in" | "out";
+    content: string;
+    createTime: number;
+    anchor: string;
+    msgType: number;
+    isAgentSent: boolean;
+    atMe: boolean;
+  }>;
+} {
+  if (!existsSync(dbPath)) return { hasMore: false, messages: [] };
+  const limit = Math.max(1, Math.min(options.limit ?? 35, 100));
+  const myUserId = options.myUserId ?? "";
+  const myNames = options.myNames ?? new Set<string>();
+  const db = openReadOnly(dbPath);
+  try {
+    const hasCursor =
+      options.beforeCreateTime !== undefined && options.beforeId !== undefined;
+    const sql = hasCursor
+      ? `SELECT id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, msg_type, position
+         FROM messages
+         WHERE chat_id = ?
+           AND (create_time < ? OR (create_time = ? AND id < ?))
+         ORDER BY create_time DESC, position DESC, id DESC
+         LIMIT ?`
+      : `SELECT id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, msg_type, position
+         FROM messages
+         WHERE chat_id = ?
+         ORDER BY create_time DESC, position DESC, id DESC
+         LIMIT ?`;
+    const rawRows = (
+      hasCursor
+        ? db
+            .prepare(sql)
+            .all(
+              chatId,
+              options.beforeCreateTime!,
+              options.beforeCreateTime!,
+              options.beforeId!,
+              limit + 1,
+            )
+        : db.prepare(sql).all(chatId, limit + 1)
+    ) as Array<Record<string, unknown>>;
+
+    const hasMore = rawRows.length > limit;
+    const sliced = hasMore ? rawRows.slice(0, limit) : rawRows;
+    sliced.reverse();
+
+    const msgIds = sliced.map((r) => String(r.msg_id ?? "")).filter(Boolean);
+    const agentSentIds = new Set<string>();
+    if (msgIds.length > 0) {
+      try {
+        const placeholders = msgIds.map(() => "?").join(",");
+        const sentRows = db
+          .prepare(`SELECT msg_id FROM agent_sent WHERE msg_id IN (${placeholders})`)
+          .all(...msgIds) as Array<{ msg_id?: string }>;
+        for (const r of sentRows) {
+          if (r.msg_id) agentSentIds.add(String(r.msg_id));
+        }
+      } catch {
+        // ignore if agent_sent table does not exist
+      }
+    }
+
+    const effectiveNames = new Set(myNames);
+    if (myUserId) {
+      for (const r of sliced) {
+        if (String(r.sender_id ?? "") === myUserId) {
+          const sname = String(r.sender_name ?? "").trim();
+          if (sname && sname !== "我") effectiveNames.add(sname);
+        }
+      }
+    }
+
+    const messages = sliced.map((r) => {
+      const msgId = String(r.msg_id ?? "");
+      const senderId = String(r.sender_id ?? "");
+      const content = String(r.content ?? "");
+      const contentData = String(r.content_data ?? "");
+      const rawDir = String(r.direction ?? "in");
+      const direction: "in" | "out" =
+        rawDir === "out" || (Boolean(myUserId) && senderId === myUserId) ? "out" : "in";
+      return {
+        id: Number(r.id ?? 0),
+        msgId,
+        senderId,
+        senderName: String(r.sender_name ?? ""),
+        direction,
+        content,
+        createTime: Number(r.create_time ?? 0),
+        anchor: String(r.anchor ?? ""),
+        msgType: Number(r.msg_type ?? 0),
+        isAgentSent: agentSentIds.has(msgId),
+        atMe:
+          direction === "in" &&
+          detectAtMe(content, contentData, effectiveNames, myUserId, {
+            ignoreAtAll: options.ignoreAtAll,
+          }),
+      };
+    });
+
+    return { hasMore, messages };
+  } finally {
+    db.close();
+  }
+}
+
+export function resolveChatMetaFromDb(
+  dbPath: string,
+  chatId: string,
+  myUserId = "",
+): { chatName: string; chatType: ChatType } | null {
+  if (!existsSync(dbPath) || !chatId) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const chatRow = db
+      .prepare("SELECT name, chat_type FROM chats WHERE chat_id = ? LIMIT 1")
+      .get(chatId) as { name?: string; chat_type?: number } | undefined;
+
+    const msgMeta = db
+      .prepare(
+        "SELECT chat_name, chat_type FROM messages WHERE chat_id = ? ORDER BY create_time DESC, id DESC LIMIT 1",
+      )
+      .get(chatId) as { chat_name?: string; chat_type?: number } | undefined;
+
+    const rawTypeNum = Number(chatRow?.chat_type ?? msgMeta?.chat_type ?? 0);
+    const chatType: ChatType = CHAT_TYPE_MAP[rawTypeNum] ?? "unknown";
+    let chatName = String(chatRow?.name || msgMeta?.chat_name || "").trim();
+
+    if (chatType === "p2p" && (!chatName || chatName === "系统消息" || chatName === chatId)) {
+      const otherSender = db
+        .prepare(
+          `SELECT sender_name FROM messages
+           WHERE chat_id = ?
+             AND sender_id != '' AND sender_id != ?
+             AND sender_id != '1'
+             AND COALESCE(msg_type, 0) != 6
+             AND sender_name != '' AND sender_name != '我'
+           ORDER BY create_time DESC, id DESC
+           LIMIT 1`,
+        )
+        .get(chatId, myUserId) as { sender_name?: string } | undefined;
+
+      if (otherSender?.sender_name) {
+        chatName = String(otherSender.sender_name).trim();
+      } else {
+        const ownMsg = db
+          .prepare(
+            `SELECT sender_name FROM messages
+             WHERE chat_id = ? AND (sender_id = ? OR direction = 'out')
+             LIMIT 1`,
+          )
+          .get(chatId, myUserId) as { sender_name?: string } | undefined;
+        if (ownMsg) {
+          const ownName = String(ownMsg.sender_name || "").trim();
+          chatName = ownName && ownName !== "我" ? `${ownName}（和自己的会话）` : "和自己的会话";
+        }
+      }
+    }
+
+    if (!chatName && chatType === "unknown") return null;
+    return { chatName: chatName || chatId, chatType };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function searchLocalChats(
+  dbPath: string,
+  query: string,
+  limit = 20,
+): Array<{ chatId: string; name: string; chatType: ChatType }> {
+  if (!existsSync(dbPath)) return [];
+  const capped = Math.max(1, Math.min(limit, 50));
+  const db = openReadOnly(dbPath);
+  try {
+    const trimmed = query.trim();
+    const rows = (
+      trimmed
+        ? db
+            .prepare(
+              `SELECT chat_id, name, chat_type FROM chats
+               WHERE name LIKE ? OR chat_id LIKE ?
+               ORDER BY updated_at DESC
+               LIMIT ?`,
+            )
+            .all(`%${trimmed}%`, `%${trimmed}%`, capped)
+        : db
+            .prepare(
+              `SELECT chat_id, name, chat_type FROM chats
+               ORDER BY updated_at DESC
+               LIMIT ?`,
+            )
+            .all(capped)
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      chatId: String(r.chat_id ?? ""),
+      name: String(r.name ?? ""),
+      chatType: CHAT_TYPE_MAP[Number(r.chat_type ?? 0)] ?? "unknown",
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+const STYLE_SAMPLE_URL_RE = /https?:\/\/|www\./i;
+const STYLE_SAMPLE_EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+const STYLE_SAMPLE_TAG_RE =
+  /^\[.*\]$|\[富文本\]|\[图片\]|\[卡片\]|\[文件\]|\[视频\]|\[语音\]|\[合并转发\]|\[系统消息\]|\[分享日程\]|（已编辑）/;
+const STYLE_SAMPLE_BOT_OR_CMD_RE = /^@.*机器人|^\/\w+/;
+const STYLE_SAMPLE_SECRET_TOKEN_RE =
+  /\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{8,}\b/;
+const STYLE_SAMPLE_LONG_DIGITS_RE = /\b\d{6,}\b/;
+const STYLE_SAMPLE_HAS_CJK_RE = /[\u4e00-\u9fff].*[\u4e00-\u9fff]/;
+
+export function isSafeStyleSample(raw: string): boolean {
+  const text = (raw || "").trim();
+  if (text.length < 3 || text.length > 60) return false;
+  if (text.split("\n").length > 2) return false;
+  if (STYLE_SAMPLE_URL_RE.test(text)) return false;
+  if (STYLE_SAMPLE_EMAIL_RE.test(text)) return false;
+  if (STYLE_SAMPLE_TAG_RE.test(text)) return false;
+  if (STYLE_SAMPLE_BOT_OR_CMD_RE.test(text)) return false;
+  if (STYLE_SAMPLE_SECRET_TOKEN_RE.test(text)) return false;
+  if (STYLE_SAMPLE_LONG_DIGITS_RE.test(text)) return false;
+  if (!STYLE_SAMPLE_HAS_CJK_RE.test(text)) return false;
+  return true;
+}
+
+export interface OwnerStyleSamples {
+  sameChat: string[];
+  recent: string[];
+}
+
+export function readOwnerStyleSamples(
+  dbPath: string,
+  options: {
+    chatId?: string;
+    myUserId?: string;
+    limit?: number;
+  } = {},
+): OwnerStyleSamples {
+  if (!existsSync(dbPath)) return { sameChat: [], recent: [] };
+  const limit = Math.max(1, Math.min(options.limit ?? 6, 12));
+  const sameChatCap = Math.min(4, limit);
+  const db = openReadOnly(dbPath);
+  try {
+    const agentSentIds = new Set<string>();
+    try {
+      const sentRows = db
+        .prepare("SELECT msg_id FROM agent_sent ORDER BY rowid DESC LIMIT 500")
+        .all() as Array<{ msg_id?: string }>;
+      for (const r of sentRows) {
+        if (r.msg_id) agentSentIds.add(String(r.msg_id));
+      }
+    } catch {
+      // agent_sent table may not exist yet
+    }
+
+    const collectFromRows = (
+      rows: Array<Record<string, unknown>>,
+      seen: Set<string>,
+      cap: number,
+    ): string[] => {
+      const out: string[] = [];
+      for (const r of rows) {
+        const msgId = String(r.msg_id ?? "");
+        if (msgId && agentSentIds.has(msgId)) continue;
+        const normalized = String(r.content ?? "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!normalized || seen.has(normalized)) continue;
+        if (!isSafeStyleSample(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+        if (out.length >= cap) break;
+      }
+      return out;
+    };
+
+    const seen = new Set<string>();
+    const sameChat: string[] = [];
+    const myUid = options.myUserId?.trim() || "";
+
+    if (options.chatId) {
+      const sameChatRows = (
+        myUid
+          ? db
+              .prepare(
+                `SELECT msg_id, content FROM messages
+                 WHERE chat_id = ? AND (direction = 'out' OR sender_id = ?) AND COALESCE(msg_type, 0) IN (2, 4)
+                 ORDER BY create_time DESC, id DESC
+                 LIMIT 40`,
+              )
+              .all(options.chatId, myUid)
+          : db
+              .prepare(
+                `SELECT msg_id, content FROM messages
+                 WHERE chat_id = ? AND direction = 'out' AND COALESCE(msg_type, 0) IN (2, 4)
+                 ORDER BY create_time DESC, id DESC
+                 LIMIT 40`,
+              )
+              .all(options.chatId)
+      ) as Array<Record<string, unknown>>;
+      sameChat.push(...collectFromRows(sameChatRows, seen, sameChatCap));
+    }
+
+    const remaining = Math.max(0, limit - sameChat.length);
+    const recent: string[] = [];
+    if (remaining > 0) {
+      const globalRows = (
+        myUid
+          ? db
+              .prepare(
+                `SELECT msg_id, content FROM messages
+                 WHERE (direction = 'out' OR sender_id = ?) AND COALESCE(msg_type, 0) IN (2, 4)
+                 ORDER BY create_time DESC, id DESC
+                 LIMIT 80`,
+              )
+              .all(myUid)
+          : db
+              .prepare(
+                `SELECT msg_id, content FROM messages
+                 WHERE direction = 'out' AND COALESCE(msg_type, 0) IN (2, 4)
+                 ORDER BY create_time DESC, id DESC
+                 LIMIT 80`,
+              )
+              .all()
+      ) as Array<Record<string, unknown>>;
+      recent.push(...collectFromRows(globalRows, seen, remaining));
+    }
+
+    return { sameChat, recent };
+  } catch {
+    return { sameChat: [], recent: [] };
+  } finally {
+    db.close();
+  }
+}
+
+export interface LocalChatSearchItem {
+  chatId: string;
+  name: string;
+  chatType: ChatType;
+}
+
+export function searchLocalChatsDetailed(
+  dbPath: string,
+  query: string,
+  options: { myUserId?: string; limit?: number; chatTypeFilter?: "all" | "p2p" | "group" } = {},
+): LocalChatSearchItem[] {
+  if (!existsSync(dbPath)) return [];
+  const limit = Math.max(1, Math.min(options.limit ?? 30, 60));
+  const myUserId = options.myUserId?.trim() ?? "";
+  const chatTypeFilter = options.chatTypeFilter ?? "all";
+  const trimmed = query.trim().toLowerCase();
+  const db = openReadOnly(dbPath);
+  try {
+    // Gather chats from chats table plus any chat_id seen only in messages, resolving p2p names.
+    const rows = db
+      .prepare(
+        `WITH msg_agg AS (
+           SELECT
+             chat_id,
+             MAX(chat_type) AS msg_chat_type,
+             MAX(CASE WHEN chat_name != '' AND chat_name != '系统消息' THEN chat_name ELSE '' END) AS msg_chat_name,
+             MAX(CASE
+               WHEN sender_id != '' AND sender_id != ? AND sender_id != '1'
+                    AND COALESCE(msg_type, 0) != 6
+                    AND sender_name != '' AND sender_name != '我'
+               THEN sender_name ELSE ''
+             END) AS other_sender_name,
+             MAX(create_time) AS last_ts
+           FROM messages
+           GROUP BY chat_id
+         )
+         SELECT
+           c.chat_id AS chat_id,
+           COALESCE(NULLIF(NULLIF(c.name, ''), '系统消息'), NULLIF(m.msg_chat_name, ''), NULLIF(m.other_sender_name, ''), c.chat_id) AS resolved_name,
+           COALESCE(NULLIF(c.chat_type, 0), m.msg_chat_type, 0) AS chat_type,
+           COALESCE(m.last_ts, 0) AS last_ts,
+           c.updated_at AS updated_at
+         FROM chats c
+         LEFT JOIN msg_agg m ON m.chat_id = c.chat_id
+         UNION
+         SELECT
+           m.chat_id AS chat_id,
+           COALESCE(NULLIF(m.msg_chat_name, ''), NULLIF(m.other_sender_name, ''), m.chat_id) AS resolved_name,
+           COALESCE(m.msg_chat_type, 0) AS chat_type,
+           COALESCE(m.last_ts, 0) AS last_ts,
+           '' AS updated_at
+         FROM msg_agg m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE c.chat_id IS NULL
+         ORDER BY last_ts DESC, updated_at DESC
+         LIMIT 500`,
+      )
+      .all(myUserId) as Array<Record<string, unknown>>;
+
+    const seen = new Set<string>();
+    const results: LocalChatSearchItem[] = [];
+    for (const r of rows) {
+      const chatId = String(r.chat_id ?? "").trim();
+      if (!chatId || seen.has(chatId)) continue;
+      const name = String(r.resolved_name ?? "").trim() || chatId;
+      if (trimmed && !name.toLowerCase().includes(trimmed) && !chatId.toLowerCase().includes(trimmed)) {
+        continue;
+      }
+      const chatType = CHAT_TYPE_MAP[Number(r.chat_type ?? 0)] ?? "unknown";
+      if (chatTypeFilter === "p2p" && chatType !== "p2p") continue;
+      if (chatTypeFilter === "group" && chatType !== "group" && chatType !== "topic_group") {
+        continue;
+      }
+      seen.add(chatId);
+      results.push({
+        chatId,
+        name,
+        chatType,
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export interface LocalSenderSearchItem {
+  senderId: string;
+  name: string;
+  recentChatName: string;
+}
+
+export function searchLocalSenders(
+  dbPath: string,
+  query: string,
+  options: { myUserId?: string; limit?: number } = {},
+): LocalSenderSearchItem[] {
+  if (!existsSync(dbPath)) return [];
+  const limit = Math.max(1, Math.min(options.limit ?? 30, 60));
+  const myUserId = options.myUserId?.trim() ?? "";
+  const trimmed = query.trim();
+  const db = openReadOnly(dbPath);
+  try {
+    const sql = trimmed
+      ? `SELECT
+           m.sender_id AS sender_id,
+           m.sender_name AS sender_name,
+           COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS recent_chat_name,
+           MAX(m.create_time) AS last_ts
+         FROM messages m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE m.sender_id != ''
+           AND m.sender_id != '1'
+           AND m.sender_id != ?
+           AND m.sender_name != ''
+           AND m.sender_name != '我'
+           AND (m.sender_name LIKE ? OR m.sender_id LIKE ?)
+         GROUP BY m.sender_id
+         ORDER BY last_ts DESC
+         LIMIT ?`
+      : `SELECT
+           m.sender_id AS sender_id,
+           m.sender_name AS sender_name,
+           COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS recent_chat_name,
+           MAX(m.create_time) AS last_ts
+         FROM messages m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE m.sender_id != ''
+           AND m.sender_id != '1'
+           AND m.sender_id != ?
+           AND m.sender_name != ''
+           AND m.sender_name != '我'
+         GROUP BY m.sender_id
+         ORDER BY last_ts DESC
+         LIMIT ?`;
+    const rows = (
+      trimmed
+        ? db.prepare(sql).all(myUserId, `%${trimmed}%`, `%${trimmed}%`, limit)
+        : db.prepare(sql).all(myUserId, limit)
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      senderId: String(r.sender_id ?? "").trim(),
+      name: String(r.sender_name ?? "").trim(),
+      recentChatName: String(r.recent_chat_name ?? "").trim(),
+    }));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export function findP2pChatIdBySenderId(dbPath: string, senderId: string): string | null {
+  if (!existsSync(dbPath) || !senderId.trim()) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const row = db
+      .prepare(
+        `SELECT chat_id FROM messages
+         WHERE chat_type = 1 AND sender_id = ?
+         ORDER BY create_time DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(senderId.trim()) as { chat_id?: string } | undefined;
+    return row?.chat_id ? String(row.chat_id) : null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+export function resolveLocalEntityLabels(
+  dbPath: string,
+  kind: "chat" | "sender",
+  ids: string[],
+  myUserId = "",
+): Record<string, string> {
+  const unique = [...new Set(ids.map((s) => s.trim()).filter(Boolean))];
+  if (unique.length === 0 || !existsSync(dbPath)) return {};
+  const result: Record<string, string> = {};
+  if (kind === "chat") {
+    for (const id of unique) {
+      const meta = resolveChatMetaFromDb(dbPath, id, myUserId);
+      if (meta?.chatName && meta.chatName !== id) {
+        result[id] = meta.chatName;
+      }
+    }
+    return result;
+  }
+
+  const db = openReadOnly(dbPath);
+  try {
+    const placeholders = unique.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT sender_id, sender_name FROM messages
+         WHERE sender_id IN (${placeholders})
+           AND sender_name != '' AND sender_name != '我'
+         GROUP BY sender_id`,
+      )
+      .all(...unique) as Array<{ sender_id?: string; sender_name?: string }>;
+    for (const r of rows) {
+      const sid = String(r.sender_id ?? "").trim();
+      const sname = String(r.sender_name ?? "").trim();
+      if (sid && sname) result[sid] = sname;
+    }
+    return result;
+  } catch {
+    return {};
+  } finally {
+    db.close();
+  }
+}
+
+export interface OwnerManualReplyCheck {
+  replied: boolean;
+  msgId?: string;
+  content?: string;
+  createTime?: number;
+}
+
+export function hasOwnerManualReplyAfter(
+  dbPath: string,
+  options: {
+    chatId: string;
+    afterCreateTime: number;
+    myUserId?: string;
+    anchor?: string;
+    excludeMsgIds?: string[];
+  },
+): OwnerManualReplyCheck {
+  if (!existsSync(dbPath) || !options.chatId || options.afterCreateTime <= 0) {
+    return { replied: false };
+  }
+  const db = openReadOnly(dbPath);
+  try {
+    const myUid = options.myUserId?.trim() ?? "";
+    const anchor = options.anchor?.trim() ?? "";
+    const excludeSet = new Set((options.excludeMsgIds ?? []).filter(Boolean));
+
+    const sql = anchor
+      ? `SELECT msg_id, content, create_time FROM messages
+         WHERE chat_id = ?
+           AND create_time >= ?
+           AND (direction = 'out' ${myUid ? "OR sender_id = ?" : ""})
+           AND COALESCE(msg_type, 0) != 6
+           AND (anchor = ? OR root_id = ? OR anchor = '')
+         ORDER BY create_time DESC, id DESC
+         LIMIT 15`
+      : `SELECT msg_id, content, create_time FROM messages
+         WHERE chat_id = ?
+           AND create_time >= ?
+           AND (direction = 'out' ${myUid ? "OR sender_id = ?" : ""})
+           AND COALESCE(msg_type, 0) != 6
+         ORDER BY create_time DESC, id DESC
+         LIMIT 15`;
+
+    const params: Array<string | number> = [options.chatId, options.afterCreateTime];
+    if (myUid) params.push(myUid);
+    if (anchor) params.push(anchor, anchor);
+
+    const rows = db.prepare(sql).all(...params) as Array<{
+      msg_id?: string;
+      content?: string;
+      create_time?: number;
+    }>;
+    if (rows.length === 0) return { replied: false };
+
+    const msgIds = rows.map((r) => String(r.msg_id ?? "")).filter(Boolean);
+    const agentSentIds = new Set<string>();
+    if (msgIds.length > 0) {
+      try {
+        const placeholders = msgIds.map(() => "?").join(",");
+        const sentRows = db
+          .prepare(`SELECT msg_id FROM agent_sent WHERE msg_id IN (${placeholders})`)
+          .all(...msgIds) as Array<{ msg_id?: string }>;
+        for (const s of sentRows) {
+          if (s.msg_id) agentSentIds.add(String(s.msg_id));
+        }
+      } catch {
+        // agent_sent table may not exist yet
+      }
+    }
+
+    for (const r of rows) {
+      const mid = String(r.msg_id ?? "");
+      if (!mid || excludeSet.has(mid) || agentSentIds.has(mid)) continue;
+      return {
+        replied: true,
+        msgId: mid,
+        content: String(r.content ?? ""),
+        createTime: Number(r.create_time ?? 0),
+      };
+    }
+    return { replied: false };
+  } catch {
+    return { replied: false };
+  } finally {
+    db.close();
+  }
+}
+
+export type GroupFollowUpReason = "reply_to_me" | "topic_followup" | "recent_conversation";
+
+export function checkGroupFollowUpSignal(
+  dbPath: string,
+  msg: Pick<
+    RawLarkMessage,
+    "id" | "chatId" | "senderId" | "parentId" | "rootId" | "anchor" | "createTime" | "mentionsOthers"
+  >,
+  myUserId: string,
+  options: { followUpWindowSec?: number; topicWindowSec?: number } = {},
+): { isFollowUp: boolean; reason: GroupFollowUpReason | null } {
+  if (!existsSync(dbPath) || !msg.chatId || msg.mentionsOthers) {
+    return { isFollowUp: false, reason: null };
+  }
+  const followUpWindowSec = options.followUpWindowSec ?? 300;
+  const topicWindowSec = options.topicWindowSec ?? 1800;
+  const myUid = myUserId.trim();
+  const db = openReadOnly(dbPath);
+  try {
+    // 1. Direct quote/reply to one of my messages
+    if (msg.parentId) {
+      const parent = db
+        .prepare("SELECT direction, sender_id FROM messages WHERE msg_id = ? LIMIT 1")
+        .get(msg.parentId) as { direction?: string; sender_id?: string } | undefined;
+      if (
+        parent &&
+        (String(parent.direction ?? "") === "out" ||
+          (myUid && String(parent.sender_id ?? "") === myUid))
+      ) {
+        return { isFollowUp: true, reason: "reply_to_me" };
+      }
+    }
+
+    // 2. Reply in a topic/thread where I recently participated
+    const threadKey = msg.anchor || msg.rootId;
+    if (threadKey) {
+      const minTopicTime = msg.createTime > 0 ? msg.createTime - topicWindowSec : 0;
+      const myTopicRow = db
+        .prepare(
+          `SELECT id FROM messages
+           WHERE chat_id = ?
+             AND (anchor = ? OR root_id = ? OR msg_id = ?)
+             AND (direction = 'out' ${myUid ? "OR sender_id = ?" : ""})
+             AND create_time >= ?
+           LIMIT 1`,
+        )
+        .get(
+          ...(myUid
+            ? [msg.chatId, threadKey, threadKey, threadKey, myUid, minTopicTime]
+            : [msg.chatId, threadKey, threadKey, threadKey, minTopicTime]),
+        );
+      if (myTopicRow) {
+        return { isFollowUp: true, reason: "topic_followup" };
+      }
+    }
+
+    // 3. Recent conversation window in main group chat:
+    //    I replied within followUpWindowSec and the same counterpart (or immediate responder) follows up.
+    if (msg.createTime > 0) {
+      const minTime = msg.createTime - followUpWindowSec;
+      const recentRows = db
+        .prepare(
+          `SELECT id, sender_id, direction, create_time FROM messages
+           WHERE chat_id = ?
+             AND id < ?
+             AND create_time >= ?
+             AND COALESCE(msg_type, 0) != 6
+           ORDER BY create_time DESC, id DESC
+           LIMIT 10`,
+        )
+        .all(msg.chatId, msg.id, minTime) as Array<{
+        id?: number;
+        sender_id?: string;
+        direction?: string;
+        create_time?: number;
+      }>;
+
+      let interveningOthers = 0;
+      let myOutIdx = -1;
+      let myOutTime = 0;
+      for (let i = 0; i < recentRows.length; i += 1) {
+        const r = recentRows[i];
+        const isMe =
+          String(r.direction ?? "") === "out" || (myUid && String(r.sender_id ?? "") === myUid);
+        if (isMe) {
+          myOutIdx = i;
+          myOutTime = Number(r.create_time ?? 0);
+          break;
+        }
+        if (String(r.sender_id ?? "") !== msg.senderId) {
+          interveningOthers += 1;
+        }
+      }
+
+      if (myOutIdx >= 0) {
+        const elapsed = msg.createTime - myOutTime;
+        // Same person spoke right before my reply, or followed up immediately after my reply
+        const samePersonPrior = recentRows
+          .slice(myOutIdx + 1)
+          .some((r) => String(r.sender_id ?? "") === msg.senderId);
+        if (samePersonPrior && interveningOthers <= 1 && elapsed <= followUpWindowSec) {
+          return { isFollowUp: true, reason: "recent_conversation" };
+        }
+        if (interveningOthers === 0 && elapsed <= Math.min(180, followUpWindowSec)) {
+          return { isFollowUp: true, reason: "recent_conversation" };
+        }
+      }
+    }
+
+    return { isFollowUp: false, reason: null };
+  } catch {
+    return { isFollowUp: false, reason: null };
+  } finally {
+    db.close();
+  }
+}
+
+export function resolveMentionUsersByNames(
+  dbPath: string,
+  chatId: string,
+  names: string[],
+): Array<{ userId: string; name: string }> {
+  if (!existsSync(dbPath) || names.length === 0) return [];
+  const uniqueNames = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
+  if (uniqueNames.length === 0) return [];
+
+  const db = openReadOnly(dbPath);
+  try {
+    const out: Array<{ userId: string; name: string }> = [];
+    const seenUserIds = new Set<string>();
+    const stmt = db.prepare(
+      `SELECT sender_id, sender_name,
+              MAX(CASE WHEN chat_id = ? THEN 1 ELSE 0 END) AS in_target_chat,
+              MAX(id) AS latest_id
+       FROM messages
+       WHERE sender_name = ?
+         AND COALESCE(sender_id, '') != ''
+         AND COALESCE(msg_type, 0) != 6
+       GROUP BY sender_id, sender_name
+       ORDER BY in_target_chat DESC, latest_id DESC
+       LIMIT 5`,
+    );
+
+    for (const name of uniqueNames) {
+      const rows = stmt.all(chatId, name) as Array<{
+        sender_id?: string;
+        sender_name?: string;
+      }>;
+      const match = rows.find((r) => /^\d+$/.test(String(r.sender_id ?? "").trim()));
+      if (!match) continue;
+      const userId = String(match.sender_id).trim();
+      if (seenUserIds.has(userId)) continue;
+      seenUserIds.add(userId);
+      out.push({ userId, name });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
