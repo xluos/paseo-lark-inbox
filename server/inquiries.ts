@@ -4,7 +4,8 @@ import path from "node:path";
 import type { ChatType } from "../shared/contracts";
 import type { RawLarkMessage } from "./sqlite-reader";
 
-const DEFAULT_INQUIRY_TTL_MS = 4 * 60 * 60 * 1000;
+export const DEFAULT_INQUIRY_TTL_MS = 48 * 60 * 60 * 1000;
+export const FOLLOW_UP_MS = 15 * 60 * 1000;
 const P2P_ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 const GROUP_ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 const GROUP_TOPIC_MATCH_WINDOW_MS = 60 * 60 * 1000;
@@ -27,6 +28,17 @@ export interface OutboundInquiry {
   createdAt: number;
   expiresAt: number;
   replyCount: number;
+  repliedAt?: number;
+  previousQuotes?: Array<{ sentMsgId: string; anchor: string; expiresAt: number }>;
+}
+
+function retainQuotes(current: OutboundInquiry, previous: OutboundInquiry, now: number): void {
+  const quotes = [
+    ...(current.previousQuotes ?? []),
+    { sentMsgId: previous.sentMsgId, anchor: previous.anchor, expiresAt: previous.expiresAt },
+    ...(previous.previousQuotes ?? []),
+  ].filter((quote) => quote.expiresAt > now && (quote.sentMsgId || quote.anchor));
+  current.previousQuotes = quotes.slice(0, MAX_STORED_INQUIRIES);
 }
 
 export interface RegisterInquiryInput {
@@ -242,16 +254,30 @@ export function scoreInquiryRelevance(
   return score;
 }
 
+function isForegroundActive(item: OutboundInquiry, nowMs: number): boolean {
+  if (item.expiresAt <= nowMs) return false;
+  if (item.repliedAt == null) return true;
+  return nowMs - item.repliedAt <= FOLLOW_UP_MS;
+}
+
 export class OutboundInquiryStore {
   private inquiries: OutboundInquiry[] = [];
   private storePath: string;
   private now: () => number;
   private listeners = new Set<() => void>();
+  private lastVisibleSignature = "";
 
   constructor(storePath: string, options: { now?: () => number } = {}) {
     this.storePath = storePath;
     this.now = options.now ?? (() => Date.now());
     this.load();
+  }
+
+  private computeVisibleSignature(nowMs = this.now()): string {
+    return this.inquiries
+      .filter((item) => isForegroundActive(item, nowMs))
+      .map((item) => item.id)
+      .join(",");
   }
 
   subscribe(listener: () => void): () => void {
@@ -262,6 +288,7 @@ export class OutboundInquiryStore {
   }
 
   private notify(): void {
+    this.lastVisibleSignature = this.computeVisibleSignature();
     for (const listener of this.listeners) {
       try {
         listener();
@@ -281,16 +308,38 @@ export class OutboundInquiryStore {
   private load(): void {
     if (!existsSync(this.storePath)) {
       this.inquiries = [];
+      this.lastVisibleSignature = "";
       return;
     }
     try {
       const parsed = JSON.parse(readFileSync(this.storePath, "utf8")) as {
         inquiries?: OutboundInquiry[];
       };
-      this.inquiries = Array.isArray(parsed.inquiries) ? parsed.inquiries : [];
-      this.pruneExpired();
+      const records = Array.isArray(parsed.inquiries) ? parsed.inquiries : [];
+      const latest = new Map<string, OutboundInquiry>();
+      const now = this.now();
+      let migrated = false;
+      for (const item of records.sort((left, right) => right.createdAt - left.createdAt)) {
+        const key = JSON.stringify([item.originAgentId, item.chatId]);
+        const current = latest.get(key);
+        if (current) {
+          retainQuotes(current, item, now);
+          migrated = true;
+          continue;
+        }
+        if (item.replyCount > 0 && item.repliedAt == null) {
+          item.repliedAt = item.createdAt;
+          migrated = true;
+        }
+        latest.set(key, item);
+      }
+      this.inquiries = [...latest.values()];
+      const pruned = this.pruneExpired();
+      this.lastVisibleSignature = this.computeVisibleSignature(now);
+      if (migrated || pruned) this.save();
     } catch {
       this.inquiries = [];
+      this.lastVisibleSignature = "";
     }
   }
 
@@ -305,16 +354,33 @@ export class OutboundInquiryStore {
     }
   }
 
-  private pruneExpired(): void {
+  private pruneExpired(): boolean {
     const nowMs = this.now();
+    const before = this.inquiries.length;
     this.inquiries = this.inquiries
       .filter((i) => i.expiresAt > nowMs && Boolean(i.originAgentId) && Boolean(i.chatId))
       .slice(0, MAX_STORED_INQUIRIES);
+    return this.inquiries.length !== before;
   }
 
-  listActive(): OutboundInquiry[] {
+  pruneAndNotifyIfChanged(): void {
+    const pruned = this.pruneExpired();
+    if (pruned) {
+      this.save();
+    }
+    const nextSignature = this.computeVisibleSignature();
+    if (pruned || nextSignature !== this.lastVisibleSignature) {
+      this.notify();
+    }
+  }
+
+  listActive(options?: { includeSilent?: boolean }): OutboundInquiry[] {
     this.pruneExpired();
-    return [...this.inquiries];
+    if (options?.includeSilent) {
+      return [...this.inquiries];
+    }
+    const nowMs = this.now();
+    return this.inquiries.filter((item) => isForegroundActive(item, nowMs));
   }
 
   register(input: RegisterInquiryInput): OutboundInquiry {
@@ -341,6 +407,13 @@ export class OutboundInquiryStore {
       expiresAt: nowMs + (input.ttlMs ?? DEFAULT_INQUIRY_TTL_MS),
       replyCount: 0,
     };
+    const previous = this.inquiries.findIndex(
+      (item) => item.originAgentId === record.originAgentId && item.chatId === record.chatId,
+    );
+    if (previous >= 0) {
+      retainQuotes(record, this.inquiries[previous], nowMs);
+      this.inquiries.splice(previous, 1);
+    }
     this.inquiries.unshift(record);
     if (this.inquiries.length > MAX_STORED_INQUIRIES) {
       this.inquiries = this.inquiries.slice(0, MAX_STORED_INQUIRIES);
@@ -353,17 +426,19 @@ export class OutboundInquiryStore {
   recordReply(id: string): void {
     const item = this.inquiries.find((i) => i.id === id);
     if (!item) return;
+    item.repliedAt = this.now();
     item.replyCount += 1;
     this.save();
     this.notify();
   }
 
-  remove(id: string): void {
+  remove(id: string): boolean {
     const idx = this.inquiries.findIndex((i) => i.id === id);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     this.inquiries.splice(idx, 1);
     this.save();
     this.notify();
+    return true;
   }
 
   removeByChat(chatId: string, originAgentId?: string): number {
@@ -444,16 +519,14 @@ export class OutboundInquiryStore {
     if (candidates.length === 0) return null;
 
     // 1. Direct quote reply or thread reply to our exact sent message / topic anchor
+    const matchesQuote = ({ sentMsgId, anchor }: Pick<OutboundInquiry, "sentMsgId" | "anchor">) =>
+      (sentMsgId && [msg.parentId, msg.rootId, msg.anchor].includes(sentMsgId)) ||
+      (anchor && (msg.anchor === anchor || msg.rootId === anchor));
     for (const inq of candidates) {
-      if (
-        inq.sentMsgId &&
-        (msg.parentId === inq.sentMsgId ||
-          msg.rootId === inq.sentMsgId ||
-          msg.anchor === inq.sentMsgId)
-      ) {
-        return inq;
-      }
-      if (inq.anchor && (msg.anchor === inq.anchor || msg.rootId === inq.anchor)) {
+      if (matchesQuote(inq)) return inq;
+    }
+    for (const inq of candidates) {
+      if (inq.previousQuotes?.some((quote) => quote.expiresAt > this.now() && matchesQuote(quote))) {
         return inq;
       }
     }
@@ -465,8 +538,8 @@ export class OutboundInquiryStore {
     //    - After 15m: require topic/content relevance so unrelated later chats are never hijacked.
     if (msg.chatType === "p2p") {
       const eligible = candidates.filter((inq) => {
-        const elapsed = msgTsMs - inq.createdAt;
-        if (elapsed < -5_000) return false;
+        const elapsed = msgTsMs - (inq.repliedAt ?? inq.createdAt);
+        if (msgTsMs < inq.createdAt - 5_000) return false;
         if (elapsed <= P2P_ACTIVE_WINDOW_MS) return true;
         return scoreInquiryRelevance(msg.content ?? "", inq) >= MIN_TOPIC_ROUTE_SCORE;
       });
@@ -483,8 +556,8 @@ export class OutboundInquiryStore {
         // Cross-workspace inquiries sent into a chat bound to another workspace must only
         // match explicit quote/thread replies (step 1) so they never hijack normal group messages.
         if (inq.strictReplyMatch) continue;
-        const elapsed = msgTsMs - inq.createdAt;
-        if (elapsed < -5_000) continue;
+        const elapsed = msgTsMs - (inq.repliedAt ?? inq.createdAt);
+        if (msgTsMs < inq.createdAt - 5_000) continue;
 
         const topicRelevant =
           scoreInquiryRelevance(msg.content ?? "", inq) >= MIN_TOPIC_ROUTE_SCORE;

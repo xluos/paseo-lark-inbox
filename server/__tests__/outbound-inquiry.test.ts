@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,7 +7,7 @@ import { afterEach, describe, it } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { larkInboxSettings } from "../../shared/contracts";
 import { buildInquiryReplyPrompt, type LarkMessageBridge } from "../bridge";
-import { OutboundInquiryStore } from "../inquiries";
+import { DEFAULT_INQUIRY_TTL_MS, FOLLOW_UP_MS, OutboundInquiryStore } from "../inquiries";
 import { parseSentMsgId } from "../lark-cli";
 import { resolvePaths } from "../paths";
 import type { RawLarkMessage } from "../sqlite-reader";
@@ -70,6 +70,208 @@ afterEach(() => {
 });
 
 describe("cross-session lark_ask_chat, allowlist search, and inquiry reply backflow", () => {
+  it("merges legacy inquiries, keeps 48h quote/topic tracking after sliding 15m follow-up, and cools foreground visibility", () => {
+    const file = path.join(makeTempDir("inquiry-merge-"), "inquiries.json");
+    let now = 1_700_000_000_000;
+    const open = () => new OutboundInquiryStore(file, { now: () => now });
+    const input = {
+      originAgentId: "agent",
+      chatId: "dm",
+      chatType: "p2p" as const,
+      chatName: "Alice",
+      questionText: "app_23305 readiness 和 Supabase 门禁帮看下",
+      sentMsgId: "first",
+    };
+    const initial = open();
+    const first = initial.register(input);
+    assert.equal(first.expiresAt - first.createdAt, DEFAULT_INQUIRY_TTL_MS);
+    assert.equal(DEFAULT_INQUIRY_TTL_MS, 48 * 60 * 60 * 1000);
+
+    now += 1000;
+    const second = initial.register({
+      ...input,
+      sentMsgId: "second",
+      questionText: "app_23305 readiness 补发一个细节",
+    });
+    assert.deepEqual(initial.listActive(), [second]);
+
+    // Legacy file with duplicate (originAgentId, chatId) entries merges into one and preserves previousQuotes
+    writeFileSync(file, JSON.stringify({ inquiries: [first, { ...second, previousQuotes: [] }] }));
+    const store = open();
+    assert.equal(store.listActive().length, 1);
+
+    // Another agent in same chat stays independent
+    store.register({ ...input, originAgentId: "other", sentMsgId: "other" });
+    const message = (extra: Partial<{ parentId: string; content: string }> = {}) => ({
+      chatId: "dm",
+      chatType: "p2p" as const,
+      parentId: extra.parentId ?? "",
+      rootId: "",
+      anchor: "",
+      createTime: now / 1000,
+      atAll: false,
+      atMeDirect: false,
+      mentionsOthers: false,
+      content: extra.content ?? "",
+    });
+    assert.equal(store.matchIncoming(message({ parentId: "first" }))?.id, second.id);
+    assert.equal(store.removeByChat("dm", "other"), 1);
+
+    // Overnight (11h later): unreplied inquiry is still foreground-active and matches quoted reply
+    now += 11 * 60 * 60 * 1000;
+    assert.equal(store.listActive().length, 1);
+    assert.equal(store.matchIncoming(message({ parentId: "second", content: "我看下这两个" }))?.id, second.id);
+    store.recordReply(second.id);
+
+    // Sliding 15m follow-up window: 14m after 1st reply, short unquoted reply still matches and slides repliedAt
+    const resumed = open();
+    let notifications = 0;
+    resumed.subscribe(() => {
+      notifications += 1;
+    });
+    now += 14 * 60_000;
+    assert.equal(resumed.listActive().length, 1);
+    assert.equal(resumed.matchIncoming(message({ content: "马上查完了" }))?.replyCount, 1);
+    resumed.recordReply(second.id);
+
+    // 10m after 2nd reply (24m after 1st reply): still inside sliding 15m window
+    now += 10 * 60_000;
+    assert.equal(resumed.listActive().length, 1);
+    assert.equal(resumed.matchIncoming(message({ content: "再补一条" }))?.replyCount, 2);
+
+    // 16m after 2nd reply (> FOLLOW_UP_MS): cools into silent standby
+    now += FOLLOW_UP_MS - 10 * 60_000 + 60_000;
+    const beforeNotify = notifications;
+    resumed.pruneAndNotifyIfChanged();
+    assert.equal(notifications, beforeNotify + 1, "cooling into silent standby should notify subscribers");
+    assert.equal(resumed.listActive().length, 0, "silent standby should not clutter UI banner / pre-router");
+    assert.equal(resumed.listActive({ includeSilent: true }).length, 1);
+
+    // Unrelated unquoted chatter in silent standby MUST NOT hijack
+    assert.equal(resumed.matchIncoming(message({ content: "中午一起吃饭吗" })), null);
+
+    // Explicit quote to current OR previous sentMsgId STILL matches in silent standby (even hours later)
+    now += 2 * 60 * 60 * 1000;
+    assert.equal(resumed.matchIncoming(message({ parentId: "first", content: "搞定了" }))?.id, second.id);
+    assert.equal(resumed.matchIncoming(message({ parentId: "second", content: "刚修完" }))?.id, second.id);
+
+    // On-topic unquoted P2P conclusion 2h after "我看下" STILL matches
+    assert.equal(
+      resumed.matchIncoming(message({ content: "app_23305 的 readiness 问题我改好了" }))?.id,
+      second.id,
+    );
+
+    // Explicit removeByChat clears silent standby too so quotes stop matching
+    assert.equal(resumed.removeByChat("dm", "agent"), 1);
+    assert.equal(resumed.matchIncoming(message({ parentId: "second", content: "再补一句" })), null);
+
+    // Re-registering after reply resets replyCount to 0 and replaces prior record
+    const next = resumed.register(input);
+    resumed.recordReply(next.id);
+    const followUp = resumed.register({ ...input, sentMsgId: "follow-up" });
+    resumed.recordReply(next.id); // stale id is a no-op
+    assert.deepEqual(resumed.listActive(), [followUp]);
+    assert.equal(followUp.replyCount, 0);
+
+    // Beyond 48h TTL: fully expires and even quotes stop matching
+    now += DEFAULT_INQUIRY_TTL_MS + 1000;
+    assert.equal(resumed.matchIncoming(message({ parentId: "follow-up", content: "过两天再回" })), null);
+    assert.equal(resumed.listActive({ includeSilent: true }).length, 0);
+  });
+
+  it("keeps group @me + topic matching alive for 60m even after an earlier acknowledgement reply", () => {
+    const file = path.join(makeTempDir("inquiry-group-followup-"), "inquiries.json");
+    let now = 1_700_000_000_000;
+    const store = new OutboundInquiryStore(file, { now: () => now });
+    const grp = store.register({
+      originAgentId: "agent-grp",
+      chatId: "g_dev",
+      chatType: "group",
+      chatName: "研发群",
+      sentMsgId: "grp_msg_1",
+      questionText: "@凯军 帮看下 app_23305 readiness 和 Supabase 门禁",
+      targetNames: ["凯军"],
+    });
+
+    // 5m later: target replies "我看下"
+    now += 5 * 60_000;
+    store.recordReply(grp.id);
+
+    // 35m after first reply (> 15m FOLLOW_UP_MS, < 60m GROUP_TOPIC_MATCH_WINDOW_MS):
+    // Hidden from foreground listActive(), but @me + on-topic reply STILL matches!
+    now += 35 * 60_000;
+    assert.equal(store.listActive().length, 0);
+    assert.equal(
+      store.matchIncoming({
+        chatId: "g_dev",
+        chatType: "group",
+        parentId: "",
+        rootId: "",
+        anchor: "",
+        createTime: now / 1000,
+        atAll: false,
+        atMeDirect: true,
+        mentionsOthers: false,
+        senderName: "袁凯军",
+        content: "@我 app_23305 readiness 修完了",
+      })?.id,
+      grp.id,
+    );
+
+    // Unrelated @me after 15m does NOT match
+    assert.equal(
+      store.matchIncoming({
+        chatId: "g_dev",
+        chatType: "group",
+        parentId: "",
+        rootId: "",
+        anchor: "",
+        createTime: now / 1000,
+        atAll: false,
+        atMeDirect: true,
+        mentionsOthers: false,
+        senderName: "袁凯军",
+        content: "@我 明天吃啥",
+      }),
+      null,
+    );
+
+    // 20h later (> 60m): unquoted @me no longer matches, but explicit quote still matches within 48h
+    now += 20 * 60 * 60 * 1000;
+    assert.equal(
+      store.matchIncoming({
+        chatId: "g_dev",
+        chatType: "group",
+        parentId: "",
+        rootId: "",
+        anchor: "",
+        createTime: now / 1000,
+        atAll: false,
+        atMeDirect: true,
+        mentionsOthers: false,
+        senderName: "袁凯军",
+        content: "@我 app_23305 readiness 补发下",
+      }),
+      null,
+    );
+    assert.equal(
+      store.matchIncoming({
+        chatId: "g_dev",
+        chatType: "group",
+        parentId: "grp_msg_1",
+        rootId: "grp_msg_1",
+        anchor: "",
+        createTime: now / 1000,
+        atAll: false,
+        atMeDirect: false,
+        mentionsOthers: false,
+        senderName: "袁凯军",
+        content: "已合并上线",
+      })?.id,
+      grp.id,
+    );
+  });
+
   it("parses sent msg_id from lark send output and registers general tools", () => {
     assert.equal(parseSentMsgId("已发送 msg_id=7583999111"), "7583999111");
     assert.equal(parseSentMsgId("OK"), "");

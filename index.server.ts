@@ -785,6 +785,7 @@ export default function contribute(server: PluginServerContext) {
 
   const pollTimer = setInterval(() => {
     expirePendingDrafts();
+    inquiryStore.pruneAndNotifyIfChanged();
     void reconcileOwnerRepliedPendingDrafts(false);
     if (!settings.enabled) return;
     const paths = resolvePaths(settings);
@@ -1379,10 +1380,8 @@ export default function contribute(server: PluginServerContext) {
 
   const executeUntrackInquiry = ({ chatId, inquiryId }: { chatId: string; inquiryId?: string }) => {
     if (inquiryId) {
-      const before = inquiryStore.listActive().length;
-      inquiryStore.remove(inquiryId);
-      const after = inquiryStore.listActive().length;
-      return { ok: true, removedCount: Math.max(0, before - after) };
+      const removed = inquiryStore.remove(inquiryId);
+      return { ok: true, removedCount: removed ? 1 : 0 };
     }
     const removedCount = inquiryStore.removeByChat(chatId);
     return { ok: true, removedCount };
