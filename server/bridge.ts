@@ -10,7 +10,7 @@ import {
   type LarkInboxSettings,
   type ReplyMode,
 } from "../shared/contracts";
-import type { OutboundInquiry } from "./inquiries";
+import { matchesInquiryTarget, type OutboundInquiry } from "./inquiries";
 import {
   findCachedP2pChatIdBySenderId,
   upsertCachedChats,
@@ -249,6 +249,52 @@ function formatUnixSec(ts: number): string {
 
 const SERVICE_ACCOUNT_NAME_RE =
   /(机器人|助手|助理|平台|通知|告警|服务号|智能体|小管家|推送|运维|审批|监控|日历|文档|bot\b)/i;
+
+export function isBotSenderAllowed(
+  settings: Pick<LarkInboxSettings, "includeBots" | "botAllowSenders">,
+  msg: Pick<RawLarkMessage, "senderId" | "senderName" | "chatType" | "parentId" | "anchor">,
+  matchedInquiry: OutboundInquiry | null,
+): boolean {
+  if (settings.includeBots) return true;
+
+  const allowList = parseCsvList(settings.botAllowSenders ?? "");
+  if (allowList.length > 0) {
+    const sid = (msg.senderId ?? "").trim();
+    const sname = (msg.senderName ?? "").trim();
+    if ((sid && allowList.includes(sid)) || (sname && allowList.includes(sname))) {
+      return true;
+    }
+  }
+
+  if (matchedInquiry) {
+    if (msg.chatType === "p2p") return true;
+    if (matchesInquiryTarget(matchedInquiry, msg.senderId, msg.senderName)) {
+      return true;
+    }
+    const parentId = (msg.parentId ?? "").trim();
+    const anchor = (msg.anchor ?? "").trim();
+    const inquiryMsgIds = new Set<string>(
+      [
+        matchedInquiry.sentMsgId,
+        ...(matchedInquiry.previousQuotes ?? []).map((q) => q.sentMsgId),
+      ]
+        .map((id) => (id ?? "").trim())
+        .filter(Boolean),
+    );
+    const inquiryAnchors = new Set<string>(
+      [
+        matchedInquiry.anchor,
+        ...(matchedInquiry.previousQuotes ?? []).map((q) => q.anchor),
+      ]
+        .map((id) => (id ?? "").trim())
+        .filter(Boolean),
+    );
+    if (parentId && inquiryMsgIds.has(parentId)) return true;
+    if (anchor && (inquiryAnchors.has(anchor) || inquiryMsgIds.has(anchor))) return true;
+  }
+
+  return false;
+}
 
 function isLikelyBotSender(msg: RawLarkMessage): boolean {
   if (!msg.contentData) {
@@ -1128,7 +1174,7 @@ export class LarkMessageBridge {
           }
         }
 
-        if (!isOwn && !settings.includeBots) {
+        if (!isOwn && !isBotSenderAllowed(settings, msg, matchedInquiry)) {
           this.loadBotCache(paths.botCachePath);
           let isBot = this.botCache.get(msg.senderId);
           if (isBot === undefined && msg.senderId) {

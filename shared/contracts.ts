@@ -125,6 +125,7 @@ export const larkInboxSettings = defineSettings({
     selfCommandPrefixes: z.string().default("/ai"),
     selfCommandAutoRecall: z.boolean().default(false),
     includeBots: z.boolean().default(false),
+    botAllowSenders: z.string().default(""),
     ignorePeerAiReplies: z.boolean().default(true),
     peerAiSignatureKeywords: z.string().default(DEFAULT_PEER_AI_SIGNATURE_KEYWORDS),
     debounceSeconds: z.number().min(0).max(120).default(8),

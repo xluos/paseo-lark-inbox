@@ -164,6 +164,7 @@ function SettingsEditor({
     triggerKeywords: settings.values.triggerKeywords,
     myDisplayNames: settings.values.myDisplayNames,
     selfCommandPrefixes: settings.values.selfCommandPrefixes,
+    botAllowSenders: settings.values.botAllowSenders,
     peerAiSignatureKeywords: settings.values.peerAiSignatureKeywords,
     autoReplyKeywords: settings.values.autoReplyKeywords,
     autoReplySignature: settings.values.autoReplySignature,
@@ -197,6 +198,7 @@ function SettingsEditor({
       triggerKeywords: textDraft.triggerKeywords,
       myDisplayNames: textDraft.myDisplayNames,
       selfCommandPrefixes: textDraft.selfCommandPrefixes,
+      botAllowSenders: textDraft.botAllowSenders,
       peerAiSignatureKeywords: textDraft.peerAiSignatureKeywords,
       autoReplyKeywords: textDraft.autoReplyKeywords,
       autoReplySignature: textDraft.autoReplySignature,
@@ -215,6 +217,7 @@ function SettingsEditor({
       p.triggerKeywords !== settings.values.triggerKeywords ||
       p.myDisplayNames !== settings.values.myDisplayNames ||
       p.selfCommandPrefixes !== settings.values.selfCommandPrefixes ||
+      p.botAllowSenders !== settings.values.botAllowSenders ||
       p.peerAiSignatureKeywords !== settings.values.peerAiSignatureKeywords ||
       p.autoReplyKeywords !== settings.values.autoReplyKeywords ||
       p.autoReplySignature !== settings.values.autoReplySignature ||
@@ -858,6 +861,17 @@ function SettingsEditor({
             disabled={settings.saving}
             onValueChange={(skipBots) => void patch({ includeBots: !skipBots })}
           />
+          {!settings.values.includeBots ? (
+            <SettingsInput
+              label="机器人/智能体白名单（逗号分隔）"
+              hint="主动 @ 或提问的智能体会自动放行；此处填写日常也允许触发的机器人姓名或 ID"
+              initialValue={textDraft.botAllowSenders}
+              placeholder="例如：骆家豪的外接大脑, 7673781639872400347"
+              onChangeText={(botAllowSenders) =>
+                setTextDraft((d) => ({ ...d, botAllowSenders }))
+              }
+            />
+          ) : null}
           <SettingsSwitch
             label="自动跳过对方 AI 分身回复（防互刷）"
             value={settings.values.ignorePeerAiReplies}

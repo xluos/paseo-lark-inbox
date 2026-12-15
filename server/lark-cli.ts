@@ -113,12 +113,157 @@ export function extractInlineAtMentionNames(text: string): string[] {
   return out;
 }
 
+export interface ChatMemberRecord {
+  userId: string;
+  primaryName: string;
+  names: string[];
+}
+
+export function parseChatChattersResponse(raw: string): {
+  members: ChatMemberRecord[];
+  nextCursor: string;
+} {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return { members: [], nextCursor: "" };
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      chatters?: Record<
+        string,
+        {
+          id?: string | number;
+          name?: string;
+          localizedName?: string;
+          enUsName?: string;
+          alias?: string;
+        }
+      >;
+      groupNicknames?: Record<string, string>;
+      nextCursor?: string;
+    };
+    const chatters = parsed.chatters ?? {};
+    const groupNicknames = parsed.groupNicknames ?? {};
+    const members: ChatMemberRecord[] = [];
+    for (const [keyId, info] of Object.entries(chatters)) {
+      if (!info || typeof info !== "object") continue;
+      const uid = String(info.id ?? keyId ?? "").trim();
+      if (!/^\d+$/.test(uid)) continue;
+      const candidates = [
+        groupNicknames[uid],
+        info.localizedName,
+        info.name,
+        info.enUsName,
+        info.alias,
+      ]
+        .map((s) => (typeof s === "string" ? s.trim() : ""))
+        .filter((s) => s.length > 0 && s !== uid);
+      const uniqueNames = [...new Set(candidates)];
+      if (uniqueNames.length === 0) continue;
+      const primaryName =
+        String(info.localizedName || info.name || info.enUsName || uniqueNames[0] || "").trim();
+      members.push({ userId: uid, primaryName, names: uniqueNames });
+    }
+    const nextCursor = typeof parsed.nextCursor === "string" ? parsed.nextCursor.trim() : "";
+    return { members, nextCursor };
+  } catch {
+    return { members: [], nextCursor: "" };
+  }
+}
+
+export function matchChatMembersByNames(
+  members: ChatMemberRecord[],
+  names: string[],
+): LarkMention[] {
+  if (members.length === 0 || names.length === 0) return [];
+  const exactMap = new Map<string, string>();
+  const lowerMap = new Map<string, string>();
+  for (const m of members) {
+    for (const alias of m.names) {
+      if (!exactMap.has(alias)) exactMap.set(alias, m.userId);
+      const lower = alias.toLowerCase();
+      if (!lowerMap.has(lower)) lowerMap.set(lower, m.userId);
+    }
+  }
+  const out: LarkMention[] = [];
+  const seenUserIds = new Set<string>();
+  for (const rawName of names) {
+    const name = rawName.trim();
+    if (!name) continue;
+    const uid = exactMap.get(name) ?? lowerMap.get(name.toLowerCase());
+    if (!uid || seenUserIds.has(uid)) continue;
+    seenUserIds.add(uid);
+    out.push({ userId: uid, name });
+  }
+  return out;
+}
+
+export async function queryChatMembersForMentions(
+  paths: ResolvedPaths,
+  region: string,
+  chatId: string,
+  targetNames: string[],
+): Promise<LarkMention[]> {
+  const cid = chatId.trim();
+  if (!/^\d+$/.test(cid) || targetNames.length === 0 || !existsSync(paths.pythonBin)) {
+    return [];
+  }
+  const allMembers: ChatMemberRecord[] = [];
+  const seenMemberIds = new Set<string>();
+  const cachedSenders: Array<{ senderId: string; name: string }> = [];
+  let cursor = "";
+  const maxPages = 3;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const payloadObj: Record<string, unknown> = { chatId: cid, limit: 100 };
+    if (cursor) payloadObj.cursor = cursor;
+    const res = await runProcess(
+      paths.pythonBin,
+      ["-m", "larkx.cli", "api", "chats.PullChatChattersRequest", JSON.stringify(payloadObj)],
+      {
+        cwd: paths.larkxDir,
+        timeoutMs: 10_000,
+        env: {
+          LARKX_HOME: paths.larkxHome,
+          LARKX_REGION: region,
+        },
+      },
+    );
+    if (res.code !== 0 || !res.stdout) break;
+    const parsed = parseChatChattersResponse(res.stdout);
+    for (const m of parsed.members) {
+      if (seenMemberIds.has(m.userId)) continue;
+      seenMemberIds.add(m.userId);
+      allMembers.push(m);
+      if (m.primaryName) {
+        cachedSenders.push({ senderId: m.userId, name: m.primaryName });
+      }
+    }
+    const matchedSoFar = matchChatMembersByNames(allMembers, targetNames);
+    if (matchedSoFar.length >= targetNames.length || !parsed.nextCursor || parsed.nextCursor === cursor) {
+      break;
+    }
+    cursor = parsed.nextCursor;
+  }
+
+  if (cachedSenders.length > 0) {
+    upsertCachedSenders(paths.entityLabelsPath, cachedSenders);
+  }
+  return matchChatMembersByNames(allMembers, targetNames);
+}
+
 export async function resolveInlineMentionsForSend(
   paths: ResolvedPaths,
   region: string,
   chatId: string,
   text: string,
   existingMentions: LarkMentionInput[] = [],
+  options?: {
+    queryChatMembers?: (
+      paths: ResolvedPaths,
+      region: string,
+      chatId: string,
+      targetNames: string[],
+    ) => Promise<LarkMention[]>;
+  },
 ): Promise<LarkMention[]> {
   const merged: LarkMention[] = [];
   const seenUserIds = new Set<string>();
@@ -144,7 +289,7 @@ export async function resolveInlineMentionsForSend(
       merged.push({ userId: uid, name });
     } else {
       // Non-numeric userId (e.g. open_id "ou_...", empty string, undefined):
-      // keep the name and resolve it through the 3-tier lookup below.
+      // keep the name and resolve it through the multi-tier lookup below.
       queueNameForLookup(name);
     }
   }
@@ -172,6 +317,22 @@ export async function resolveInlineMentionsForSend(
       seenUserIds.add(m.userId);
       seenNames.add(m.name);
       merged.push(m);
+    }
+  }
+
+  const missingAfterCache = pendingNames.filter((n) => !seenNames.has(n));
+  if (missingAfterCache.length > 0 && /^\d+$/.test(chatId.trim())) {
+    const memberFetcher = options?.queryChatMembers ?? queryChatMembersForMentions;
+    try {
+      const memberResolved = await memberFetcher(paths, region, chatId, missingAfterCache);
+      for (const m of memberResolved) {
+        if (seenUserIds.has(m.userId)) continue;
+        seenUserIds.add(m.userId);
+        seenNames.add(m.name);
+        merged.push(m);
+      }
+    } catch {
+      // best-effort group member lookup
     }
   }
 
