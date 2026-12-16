@@ -606,6 +606,7 @@ describe("lark_read_session_history tool", () => {
     } as unknown as PluginServerContext;
     const mockBridge = {
       recordOutgoingSend: () => {},
+      getRecentBatch: () => null,
     } as unknown as LarkMessageBridge;
 
     const tools = createLarkAgentTools({
@@ -648,6 +649,29 @@ describe("lark_read_session_history tool", () => {
     const blockedData = blockedRes.structuredContent as { status: string; reason: string };
     assert.equal(blockedData.status, "blocked");
     assert.equal(blockedData.reason, "external_incoming_turn");
+    assert.equal(sentCount, 0);
+
+    // 2b. lark_upsert_draft MUST still work during an external incoming turn (regression check)
+    const upsertDraft = tools.find((t) => t.name === "lark_upsert_draft")!;
+    const draftRes = await upsertDraft.execute(
+      {
+        chatId: "700123",
+        chatName: "测试私聊",
+        chatType: "p2p",
+        anchor: "",
+        latestMsgId: "m_ext_1",
+        replyMode: "direct",
+        draftText: "收到，我看下回复你",
+        reasoning: "外部来信正常提交草稿",
+        suggestedAction: "reply",
+        decision: "need_human",
+        confidence: "medium",
+      },
+      execCtx,
+    );
+    const draftData = draftRes.structuredContent as { status: string; draftId: string };
+    assert.equal(draftData.status, "pending");
+    assert.ok(draftData.draftId);
     assert.equal(sentCount, 0);
 
     // 3. After agent.turn.after clears the guard -> owner foreground instruction succeeds directly

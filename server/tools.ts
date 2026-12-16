@@ -875,16 +875,6 @@ export function createLarkAgentTools(deps: {
         .describe("给主人的转达要点（当 decision 为 handoff_ack / collect_info / need_human 时建议填写）"),
     }),
     async execute(input, { agent }) {
-      if (deps.isExternalIncomingTurn?.(agent.id)) {
-        return {
-          text: "安全拦截：当前回合由外部飞书来信（<feishu_messages>）触发，禁止调用 lark_ask_chat 直接外发消息。请改用 lark_upsert_draft 提交回复草稿（命中自动回复策略时插件后端会自动代发，否则进入收件箱待主人确认）。",
-          structuredContent: {
-            status: "blocked",
-            reason: "external_incoming_turn",
-            chatId: input.chatId,
-          },
-        };
-      }
       const settings = deps.getSettings();
       const paths = resolvePaths(settings);
       const recent = deps.bridge.getRecentBatch(input.chatId, input.anchor);
