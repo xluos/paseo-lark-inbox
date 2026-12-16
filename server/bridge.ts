@@ -660,6 +660,7 @@ export class LarkMessageBridge {
     chatId: string;
     chatName: string;
     prompt: string;
+    isExternalIncoming?: boolean;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
   }) => Promise<{ ok: boolean; agentId: string | null; output: string }>;
@@ -692,6 +693,7 @@ export class LarkMessageBridge {
   private dispatchToSpecificAgent?: (input: {
     agentId: string;
     prompt: string;
+    isExternalIncoming?: boolean;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
   }) => Promise<{ ok: boolean; output: string }>;
@@ -748,6 +750,7 @@ export class LarkMessageBridge {
     dispatchToSpecificAgent?: (input: {
       agentId: string;
       prompt: string;
+      isExternalIncoming?: boolean;
       settings: LarkInboxSettings;
       paths: ResolvedPaths;
     }) => Promise<{ ok: boolean; output: string }>;
@@ -761,6 +764,7 @@ export class LarkMessageBridge {
       chatId: string;
       chatName: string;
       prompt: string;
+      isExternalIncoming?: boolean;
       settings: LarkInboxSettings;
       paths: ResolvedPaths;
     }) => Promise<{ ok: boolean; agentId: string | null; output: string }>;
@@ -1482,10 +1486,13 @@ export class LarkMessageBridge {
             group.followUpReason,
           );
 
+      const isExternalIncoming = !group.selfCommand && !group.isOwnerSelfTrigger;
+
       if (routedTargetAgentId && this.dispatchToSpecificAgent) {
         const routedRes = await this.dispatchToSpecificAgent({
           agentId: routedTargetAgentId,
           prompt,
+          isExternalIncoming,
           settings,
           paths,
         });
@@ -1509,6 +1516,7 @@ export class LarkMessageBridge {
         chatId: latest.chatId,
         chatName: latest.chatName || latest.chatId,
         prompt,
+        isExternalIncoming,
         settings,
         paths,
       });

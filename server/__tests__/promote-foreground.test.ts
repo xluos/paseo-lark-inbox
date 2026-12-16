@@ -195,6 +195,7 @@ describe("ChatAgentRouter.promoteChatToForeground", () => {
     assert.equal(fgCall.labels?.["lark-inbox/chat-id"], "chat-proj");
     assert.equal(fgCall.labels?.["lark-inbox/promoted"], "true");
     assert.match(fgCall.prompt ?? "", /并已将该飞书会话绑定到当前会话/);
+    assert.match(fgCall.prompt ?? "", /lark_ask_chat/);
   });
 
   it("uses fallback inbox context when there is no source background agent timeline", async () => {

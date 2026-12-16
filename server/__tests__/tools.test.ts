@@ -12,6 +12,7 @@ import { DraftStore } from "../store";
 import {
   buildAssistantSystemPrompt,
   createLarkAgentTools,
+  ExternalTurnGuard,
   GENERAL_LARK_TOOL_NAMES,
   LARK_ASSISTANT_SYSTEM_PROMPT,
   SAFE_LARK_TOOL_NAMES,
@@ -590,5 +591,81 @@ describe("lark_read_session_history tool", () => {
     assert.equal(pendingDraft?.suggestedAction, "react");
     assert.equal(pendingDraft?.reactionType, "OK");
     assert.equal(reactions.length, 1);
+  });
+
+  it("blocks lark_ask_chat during external incoming turns and allows it during owner foreground turns", async () => {
+    const larkxHome = makeTempDir("lark-ext-guard-");
+    const settings = larkInboxSettings.schema.parse({ larkxHome });
+    const paths = resolvePaths(settings);
+    const store = new DraftStore(paths.statePath);
+    const guard = new ExternalTurnGuard(10_000);
+
+    let sentCount = 0;
+    const mockServer = {
+      notifications: { send: async () => {} },
+    } as unknown as PluginServerContext;
+    const mockBridge = {
+      recordOutgoingSend: () => {},
+    } as unknown as LarkMessageBridge;
+
+    const tools = createLarkAgentTools({
+      server: mockServer,
+      getSettings: () => settings,
+      store,
+      bridge: mockBridge,
+      isExternalIncomingTurn: (agentId) => guard.isActive(agentId),
+      sendReply: async () => {
+        sentCount += 1;
+        return { ok: true, msgId: `om_sent_${sentCount}`, output: "OK" };
+      },
+    });
+    const askChat = tools.find((t) => t.name === "lark_ask_chat")!;
+    const execCtx = {
+      agent: { id: "fg-bound-agent", cwd: "/tmp", workspaceId: null },
+    } as unknown as Parameters<typeof askChat.execute>[1];
+
+    // 1. Assistant system prompt distinguishes external incoming turns vs direct owner instructions
+    assert.match(LARK_ASSISTANT_SYSTEM_PROMPT, /<feishu_messages>/);
+    assert.match(LARK_ASSISTANT_SYSTEM_PROMPT, /lark_ask_chat/);
+
+    // 2. External incoming turn is active -> lark_ask_chat is blocked at runtime
+    guard.mark("fg-bound-agent", 1000);
+    assert.equal(guard.isActive("fg-bound-agent", 5000), true);
+    assert.equal(guard.isActive("fg-bound-agent", 12_000), false); // TTL expired
+
+    guard.mark("fg-bound-agent");
+    const blockedRes = await askChat.execute(
+      {
+        chatId: "700123",
+        text: "收到，我来跟进",
+        anchor: "",
+        replyMode: "direct",
+        trackReply: true,
+        reason: "",
+      },
+      execCtx,
+    );
+    const blockedData = blockedRes.structuredContent as { status: string; reason: string };
+    assert.equal(blockedData.status, "blocked");
+    assert.equal(blockedData.reason, "external_incoming_turn");
+    assert.equal(sentCount, 0);
+
+    // 3. After agent.turn.after clears the guard -> owner foreground instruction succeeds directly
+    guard.clear("fg-bound-agent");
+    const allowedRes = await askChat.execute(
+      {
+        chatId: "700123",
+        text: "收到，我来跟进",
+        anchor: "",
+        replyMode: "direct",
+        trackReply: true,
+        reason: "",
+      },
+      execCtx,
+    );
+    const allowedData = allowedRes.structuredContent as { status: string; msgId: string };
+    assert.equal(allowedData.status, "sent");
+    assert.equal(allowedData.msgId, "om_sent_1");
+    assert.equal(sentCount, 1);
   });
 });

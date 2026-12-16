@@ -89,6 +89,7 @@ import {
   buildReplyStyleGuidance,
   collectGroupMentions,
   createLarkAgentTools,
+  ExternalTurnGuard,
   GENERAL_LARK_TOOL_NAMES,
   resolveChatsBoundToAgent,
   SAFE_LARK_TOOL_NAMES,
@@ -104,6 +105,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new DraftStore(initialPaths.statePath);
   const chatRouter = new ChatAgentRouter(initialPaths.chatAgentsPath);
   const inquiryStore = new OutboundInquiryStore(initialPaths.inquiriesPath);
+  const externalTurnGuard = new ExternalTurnGuard();
   const knownAssistantIds = new Set<string>();
   const workspaceProjectCache = new Map<string, string>();
   const snapshotSubscribers = new Set<(snapshot: InboxSnapshot) => void>();
@@ -461,8 +463,11 @@ export default function contribute(server: PluginServerContext) {
         reason: decision.reason,
       };
     },
-    dispatchToSpecificAgent: async ({ agentId, prompt, paths }) => {
-      return chatRouter.sendToAgentById(agentId, prompt, paths);
+    dispatchToSpecificAgent: async ({ agentId, prompt, isExternalIncoming, paths }) => {
+      if (isExternalIncoming) externalTurnGuard.mark(agentId);
+      const res = await chatRouter.sendToAgentById(agentId, prompt, paths);
+      if (isExternalIncoming && !res.ok) externalTurnGuard.clear(agentId);
+      return res;
     },
     onCancelInflight: ({ chatId, anchor, reason, paths }) => {
       const res = store.dismissSupersededByOwnerReplyDetailed(chatId, anchor, "", reason);
@@ -558,7 +563,26 @@ export default function contribute(server: PluginServerContext) {
       return { responded: false };
     },
     dispatchToChat: async (input) => {
+      const preKnownAgentId = input.isExternalIncoming
+        ? settings.chatWorkspaces?.[input.chatId]?.agentId?.trim() ||
+          (settings.sessionMode === "shared"
+            ? settings.targetAgentId
+            : (chatRouter.getAgentIdForChat(input.chatId) ?? ""))
+        : "";
+      if (input.isExternalIncoming && preKnownAgentId) {
+        externalTurnGuard.mark(preKnownAgentId);
+      }
       const res = await chatRouter.sendToChat(input);
+      if (input.isExternalIncoming) {
+        if (res.ok && res.agentId) {
+          externalTurnGuard.mark(res.agentId);
+          if (preKnownAgentId && preKnownAgentId !== res.agentId) {
+            externalTurnGuard.clear(preKnownAgentId);
+          }
+        } else if (!res.ok && preKnownAgentId) {
+          externalTurnGuard.clear(preKnownAgentId);
+        }
+      }
       if (res.agentId) knownAssistantIds.add(res.agentId);
       scheduleBroadcast();
       return res;
@@ -807,6 +831,7 @@ export default function contribute(server: PluginServerContext) {
     inquiryStore,
     chatRouter,
     resolveProjectId: (wsId) => resolveProjectIdForWorkspace(wsId),
+    isExternalIncomingTurn: (agentId) => externalTurnGuard.isActive(agentId),
     onSelfCommandDone: async ({ groupKey, selfCommandMsgId }) => {
       const paths = resolvePaths(settings);
       if (selfCommandMsgId) {
@@ -818,6 +843,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (event) => {
+    externalTurnGuard.clear(event.agent.id);
     const paths = resolvePaths(settings);
     await selfCommandReactions.markDoneByAgentId(event.agent.id, paths, settings.region);
   });
