@@ -438,7 +438,11 @@ export class DraftStore {
       existing.replyMode = input.replyMode;
       existing.messages = mergedMessages.slice(-20);
       if (input.agentId) existing.agentId = input.agentId;
-      if (input.isSelfCommand !== undefined) existing.isSelfCommand = input.isSelfCommand;
+      if (input.isSelfCommand) {
+        existing.isSelfCommand = true;
+      } else if (input.isSelfCommand === false && !existing.isSelfCommand) {
+        existing.isSelfCommand = false;
+      }
       existing.updatedAt = now;
       this.save();
       this.notify();

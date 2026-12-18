@@ -695,6 +695,7 @@ export class LarkMessageBridge {
   private scannedId = 0;
   private scannedReactionId = 0;
   private reactionCursorInitialized = false;
+  private recentReactionTriggeredMsgIds = new Map<string, number>();
   private pendingGroups = new Map<string, PendingGroup>();
   private rowInfo = new Map<number, { msgId: string; createTime: number }>();
   private recentBatches = new Map<string, RecentBatchContext>();
@@ -1162,6 +1163,14 @@ export class LarkMessageBridge {
           continue;
         }
 
+        // Skip normal message trigger if this exact message was already dispatched via owner reaction trigger
+        const reactedAt = this.recentReactionTriggeredMsgIds.get(msg.msgId);
+        if (reactedAt && Date.now() - reactedAt < 120_000) {
+          this.rowInfo.set(msg.id, { msgId: msg.msgId, createTime: msg.createTime });
+          this.scannedId = msg.id;
+          continue;
+        }
+
         const isOwn =
           (Boolean(acct.userId) && msg.senderId === acct.userId) || msg.direction === "out";
 
@@ -1387,6 +1396,18 @@ export class LarkMessageBridge {
             matchSelfCommandPrefix(targetMsg.content, settings.selfCommandPrefixes).matched
           ) {
             continue;
+          }
+
+          // Dedupe against any normal pending debounce group for the same msgId
+          this.recentReactionTriggeredMsgIds.set(targetMsg.msgId, Date.now());
+          for (const [pk, pg] of this.pendingGroups.entries()) {
+            if (pg.selfCommand) continue;
+            const filtered = pg.msgs.filter((m) => m.msgId !== targetMsg.msgId);
+            if (filtered.length === 0) {
+              this.pendingGroups.delete(pk);
+            } else if (filtered.length !== pg.msgs.length) {
+              pg.msgs = filtered;
+            }
           }
 
           const reactionKey = `${makeGroupKey(targetMsg.chatId, targetMsg.anchor)}::react:${targetMsg.msgId}`;

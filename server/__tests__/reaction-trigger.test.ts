@@ -238,4 +238,74 @@ describe("reaction-triggered AI reply", () => {
 
     db.close();
   });
+
+  it("dedupes normal message trigger when owner reacts to a just-sent message in the same poll window", async () => {
+    const dir = createTempDir();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ownerUid = "6908543106031845378";
+
+    writeFileSync(
+      path.join(dir, "credentials.json"),
+      JSON.stringify({ user_id: ownerUid, name: "张明", cookies: { session: "ok" } }),
+      "utf8",
+    );
+
+    const dbPath = path.join(dir, "messages.db");
+    const db = setupTestDb(dbPath);
+    const insertMsg = db.prepare(
+      `INSERT INTO messages (msg_id, chat_id, chat_name, chat_type, scope, anchor, sender_id, sender_name, content, position, create_time, direction)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertMsg.run("msg_init", "chat_dm_1", "张三", 1, "chat", "", "peer_1", "张三", "hello", 1, nowSec - 60, "in");
+
+    const settings = larkInboxSettings.schema.parse({
+      larkxHome: dir,
+      reactionTriggerEnabled: true,
+      reactionTriggerEmojis: "OneSecond",
+      debounceSeconds: 10,
+    });
+
+    const dispatched: RecentBatchContext[] = [];
+    let lastBatch: RecentBatchContext | null = null;
+    const bridge = new LarkMessageBridge({
+      getSettings: () => settings,
+      findPendingDraftId: () => null,
+      onDispatchStart: (batch) => {
+        lastBatch = batch;
+        return "draft_1";
+      },
+      dispatchToChat: async () => {
+        if (lastBatch) dispatched.push(lastBatch);
+        return { ok: true, agentId: "agent_1", output: "ok" };
+      },
+      onStatusChange: () => {},
+    });
+
+    // Init cursor
+    await bridge.pollOnce(false);
+    assert.equal(dispatched.length, 0);
+
+    // New DM message arrives -> enters 10s debounce buffer (not yet flushed)
+    insertMsg.run("msg_race_1", "chat_dm_1", "张三", 1, "chat", "", "peer_1", "张三", "帮我看看这个", 2, nowSec, "in");
+    await bridge.pollOnce(false);
+    assert.equal(dispatched.length, 0);
+
+    // Owner immediately reacts with OneSecond before 10s debounce expires
+    db.prepare(
+      `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run("msg_race_1", ownerUid, "OneSecond", 0, (nowSec + 1) * 1e9, nowSec + 1);
+    await bridge.pollOnce(false);
+
+    // Reaction trigger dispatches immediately AND strips msg_race_1 from the pending debounce group
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].isSelfCommand, true);
+    assert.equal(dispatched[0].selfCommandMsgId, "msg_race_1");
+
+    // Force-flushing later must NOT dispatch msg_race_1 a second time as a normal message
+    await bridge.pollOnce(true);
+    assert.equal(dispatched.length, 1);
+
+    db.close();
+  });
 });
