@@ -13,21 +13,28 @@ interface TrackedSelfCommand {
   msgId: string;
   groupKey: string;
   agentId: string;
+  processingReaction: string;
+  doneReaction: string;
   startedAt: number;
 }
 
+const PLUGIN_ADDED_REACTION_TTL_MS = 120_000;
+
 /**
  * Deterministic reaction lifecycle manager for owner `/ai` self-commands
- * when `selfCommandAutoRecall` is disabled:
- *   - On start: add `OnIt` reaction to the `/ai` command message.
- *   - On finish (draft sent/reacted/ignored or agent turn ended): remove `OnIt` and add `DONE`.
- *   - On dispatch failure: remove `OnIt` only.
+ * and owner reaction-triggered replies:
+ *   - For `/ai` (skipAddProcessingReaction=false): add `OnIt` on start, then remove `OnIt` and add `DONE` on finish.
+ *   - For reaction triggers (skipAddProcessingReaction=true): user already added `processingReaction`;
+ *     on finish, remove `processingReaction` and add `doneReaction` (default `DONE`).
+ *   - On dispatch failure: remove `processingReaction` only.
+ * Tracks plugin-added reactions so WS echo pushes never re-trigger reaction-based replies.
  * Idempotent per msgId so multiple finish signals never duplicate API calls.
  */
 export class SelfCommandReactionTracker {
   private byMsgId = new Map<string, TrackedSelfCommand>();
   private byGroupKey = new Map<string, string>();
   private byAgentId = new Map<string, string>();
+  private pluginAddedReactions = new Map<string, number>();
   private ops: ReactionOps;
 
   constructor(ops?: Partial<ReactionOps>) {
@@ -37,8 +44,35 @@ export class SelfCommandReactionTracker {
     };
   }
 
+  private reactionKey(msgId: string, reactionType: string): string {
+    return `${msgId.trim()}::${reactionType.trim().toLowerCase()}`;
+  }
+
+  private recordPluginAdded(msgId: string, reactionType: string): void {
+    const now = Date.now();
+    this.pluginAddedReactions.set(this.reactionKey(msgId, reactionType), now);
+    if (this.pluginAddedReactions.size > 200) {
+      for (const [k, ts] of this.pluginAddedReactions.entries()) {
+        if (now - ts > PLUGIN_ADDED_REACTION_TTL_MS) {
+          this.pluginAddedReactions.delete(k);
+        }
+      }
+    }
+  }
+
+  isPluginAddedReaction(msgId: string, reactionType: string): boolean {
+    const key = this.reactionKey(msgId, reactionType);
+    const ts = this.pluginAddedReactions.get(key);
+    if (!ts) return false;
+    if (Date.now() - ts > PLUGIN_ADDED_REACTION_TTL_MS) {
+      this.pluginAddedReactions.delete(key);
+      return false;
+    }
+    return true;
+  }
+
   hasActive(msgId: string): boolean {
-    return this.byMsgId.has(msgId);
+    return this.byMsgId.has(msgId.trim());
   }
 
   async markProcessing(params: {
@@ -47,28 +81,40 @@ export class SelfCommandReactionTracker {
     agentId?: string;
     paths: ResolvedPaths;
     region: string;
+    processingReaction?: string;
+    doneReaction?: string;
+    skipAddProcessingReaction?: boolean;
   }): Promise<void> {
     const msgId = params.msgId.trim();
     if (!msgId) return;
+    const processingReaction = params.processingReaction?.trim() || SELF_COMMAND_PROCESSING_REACTION;
+    const doneReaction = params.doneReaction?.trim() || SELF_COMMAND_DONE_REACTION;
     const entry: TrackedSelfCommand = {
       msgId,
       groupKey: params.groupKey,
       agentId: params.agentId?.trim() || "",
+      processingReaction,
+      doneReaction,
       startedAt: Date.now(),
     };
     this.byMsgId.set(msgId, entry);
     if (entry.groupKey) this.byGroupKey.set(entry.groupKey, msgId);
     if (entry.agentId) this.byAgentId.set(entry.agentId, msgId);
 
+    if (params.skipAddProcessingReaction) {
+      return;
+    }
+
+    this.recordPluginAdded(msgId, processingReaction);
     const res = await this.ops.addReaction(
       params.paths,
       params.region,
       msgId,
-      SELF_COMMAND_PROCESSING_REACTION,
+      processingReaction,
     );
     if (!res.ok) {
       console.warn(
-        `[lark-inbox] failed to add ${SELF_COMMAND_PROCESSING_REACTION} reaction to /ai msg ${msgId}: ${res.output}`,
+        `[lark-inbox] failed to add ${processingReaction} reaction to /ai msg ${msgId}: ${res.output}`,
       );
     }
   }
@@ -99,13 +145,16 @@ export class SelfCommandReactionTracker {
   async markDoneByMsgId(msgId: string, paths: ResolvedPaths, region: string): Promise<boolean> {
     const entry = this.take(msgId.trim());
     if (!entry) return false;
-    await this.ops
-      .removeReaction(paths, region, entry.msgId, SELF_COMMAND_PROCESSING_REACTION)
-      .catch(() => {});
-    const doneRes = await this.ops.addReaction(paths, region, entry.msgId, SELF_COMMAND_DONE_REACTION);
+    if (entry.processingReaction.toLowerCase() !== entry.doneReaction.toLowerCase()) {
+      await this.ops
+        .removeReaction(paths, region, entry.msgId, entry.processingReaction)
+        .catch(() => {});
+    }
+    this.recordPluginAdded(entry.msgId, entry.doneReaction);
+    const doneRes = await this.ops.addReaction(paths, region, entry.msgId, entry.doneReaction);
     if (!doneRes.ok) {
       console.warn(
-        `[lark-inbox] failed to add ${SELF_COMMAND_DONE_REACTION} reaction to /ai msg ${entry.msgId}: ${doneRes.output}`,
+        `[lark-inbox] failed to add ${entry.doneReaction} reaction to msg ${entry.msgId}: ${doneRes.output}`,
       );
     }
     return true;
@@ -127,7 +176,7 @@ export class SelfCommandReactionTracker {
     const entry = this.take(msgId.trim());
     if (!entry) return false;
     await this.ops
-      .removeReaction(paths, region, entry.msgId, SELF_COMMAND_PROCESSING_REACTION)
+      .removeReaction(paths, region, entry.msgId, entry.processingReaction)
       .catch(() => {});
     return true;
   }

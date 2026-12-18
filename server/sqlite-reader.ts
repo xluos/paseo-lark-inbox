@@ -1233,3 +1233,132 @@ export function resolveMentionUsersByNames(
     db.close();
   }
 }
+
+export interface RawLarkReactionEvent {
+  id: number;
+  msgId: string;
+  userId: string;
+  reactionType: string;
+  isCancelled: boolean;
+  updateTimeNs: string;
+  createTime: number;
+}
+
+export function queryLatestReactionEventId(dbPath: string): number {
+  if (!existsSync(dbPath)) return 0;
+  const db = openReadOnly(dbPath);
+  try {
+    const row = db.prepare("SELECT MAX(id) AS max_id FROM reaction_events").get() as
+      | { max_id?: number | null }
+      | undefined;
+    return Number(row?.max_id ?? 0) || 0;
+  } catch {
+    // Table may not exist yet on older LarkAgentX databases
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+export function queryNewReactionEvents(
+  dbPath: string,
+  afterId: number,
+  limit = 100,
+): RawLarkReactionEvent[] {
+  if (!existsSync(dbPath)) return [];
+  const db = openReadOnly(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, msg_id, user_id, reaction_type, is_cancelled,
+                CAST(update_time_ns AS TEXT) AS update_time_ns,
+                create_time
+         FROM reaction_events
+         WHERE id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+      .all(afterId, limit) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: Number(r.id ?? 0),
+      msgId: String(r.msg_id ?? "").trim(),
+      userId: String(r.user_id ?? "").trim(),
+      reactionType: String(r.reaction_type ?? "").trim(),
+      isCancelled: Number(r.is_cancelled ?? 0) !== 0,
+      updateTimeNs: String(r.update_time_ns ?? "0").trim(),
+      createTime: Number(r.create_time ?? 0),
+    }));
+  } catch {
+    // Table may not exist yet on older LarkAgentX databases
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+export function readRawMessageById(
+  dbPath: string,
+  msgId: string,
+  myUserId = "",
+  myNames: Set<string> = new Set(),
+): RawLarkMessage | null {
+  const trimmed = msgId.trim();
+  if (!existsSync(dbPath) || !trimmed) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const r = db
+      .prepare(
+        `SELECT m.id, m.msg_id, m.chat_id,
+                COALESCE(NULLIF(m.chat_name, ''), c.name, '') AS chat_name,
+                COALESCE(NULLIF(m.chat_type, 0), c.chat_type, 0) AS chat_type,
+                m.scope, m.anchor, m.root_id, m.parent_id,
+                m.sender_id, m.sender_name, m.msg_type, m.msg_type_name,
+                m.content, m.content_data, m.position, m.create_time, m.direction
+         FROM messages m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE m.msg_id = ?
+         ORDER BY m.position DESC, m.id DESC
+         LIMIT 1`,
+      )
+      .get(trimmed) as Record<string, unknown> | undefined;
+    if (!r) return null;
+
+    const chatTypeNum = Number(r.chat_type ?? 0);
+    const chatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
+    const content = String(r.content ?? "");
+    const contentData = String(r.content_data ?? "");
+    const mention = detectAtMention(content, contentData, myNames, myUserId);
+    const mentionsOthers = mention.hasMentionMeta && !mention.atMeDirect && !mention.atAll;
+
+    return {
+      id: Number(r.id ?? 0),
+      msgId: String(r.msg_id ?? ""),
+      chatId: String(r.chat_id ?? ""),
+      chatName: String(r.chat_name ?? ""),
+      chatTypeNum,
+      chatType,
+      scope: String(r.scope ?? "chat"),
+      anchor: String(r.anchor ?? ""),
+      rootId: String(r.root_id ?? ""),
+      parentId: String(r.parent_id ?? ""),
+      senderId: String(r.sender_id ?? ""),
+      senderName: String(r.sender_name ?? ""),
+      msgType: Number(r.msg_type ?? 0),
+      msgTypeName: String(r.msg_type_name ?? ""),
+      content,
+      contentData,
+      position: Number(r.position ?? 0),
+      createTime: Number(r.create_time ?? 0),
+      direction: String(r.direction ?? "in"),
+      atMe: mention.atMeDirect || mention.atAll,
+      atMeDirect: mention.atMeDirect,
+      atAll: mention.atAll,
+      mentionsOthers,
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}

@@ -20,11 +20,14 @@ import { queryBotStatusBatch, recallLarkMessage, resolveP2pChatIdOnline } from "
 import { parseCsvList, readLocalAccountInfo, resolvePaths, type ResolvedPaths } from "./paths";
 import {
   checkGroupFollowUpSignal,
+  queryLatestReactionEventId,
   queryLatestRow,
   queryMyNamesFromDb,
+  queryNewReactionEvents,
   queryNewRows,
   readMessageById,
   readOwnerStyleSamples,
+  readRawMessageById,
   type GroupFollowUpReason,
   type OwnerStyleSamples,
   type QuotedMessageSummary,
@@ -43,7 +46,37 @@ interface CursorRecord {
   lastId: number;
   lastMsgId: string;
   lastCreateTime: number;
+  lastReactionId?: number;
   updatedAt: number;
+}
+
+const REACTION_EMOJI_ALIASES: Record<string, string> = {
+  在做了: "onit",
+  完成: "done",
+  已完成: "done",
+  好的: "ok",
+  收到: "ok",
+  赞: "thumbsup",
+  点赞: "thumbsup",
+  思考: "thinking",
+  机器人: "robot",
+};
+
+export function normalizeReactionEmojiCode(raw: string): string {
+  const cleaned = (raw || "").trim().replace(/^[\[【(（]+|[\]】)）]+$/g, "").trim();
+  if (!cleaned) return "";
+  const lower = cleaned.toLowerCase();
+  return REACTION_EMOJI_ALIASES[cleaned] ?? REACTION_EMOJI_ALIASES[lower] ?? lower;
+}
+
+export function matchReactionTriggerEmoji(reactionType: string, emojisCsv: string): boolean {
+  const target = normalizeReactionEmojiCode(reactionType);
+  if (!target) return false;
+  const configured = parseCsvList(emojisCsv)
+    .map((item) => normalizeReactionEmojiCode(item))
+    .filter(Boolean);
+  if (configured.length === 0) return false;
+  return configured.includes(target);
 }
 
 export interface SelfCommandMatch {
@@ -199,6 +232,7 @@ interface PendingSelfCommand {
   instruction: string;
   quotedMsgId: string;
   commandMsgId?: string;
+  triggerReactionType?: string;
 }
 
 interface PendingGroup {
@@ -226,6 +260,7 @@ export interface RecentBatchContext {
   dispatchedAt: number;
   isSelfCommand?: boolean;
   selfCommandMsgId?: string;
+  selfCommandTriggerReaction?: string;
 }
 
 function escapeXml(text: string): string {
@@ -430,18 +465,31 @@ export function buildSelfCommandPrompt(
   const quotedXml = quotedMsg
     ? `\n<quoted_message msg_id="${escapeXml(quotedMsg.msgId)}">\n  <sender id="${escapeXml(quotedMsg.senderId)}" name="${escapeXml(quotedMsg.senderName || quotedMsg.senderId)}"/>\n  <timestamp unix="${quotedMsg.createTime}">${escapeXml(formatUnixSec(quotedMsg.createTime))}</timestamp>\n  <content>${escapeXml(quotedMsg.content)}</content>\n</quoted_message>\n`
     : "";
+  const isReactionTrigger = Boolean(cmd.triggerReactionType);
   const instructionText =
     cmd.instruction ||
-    (quotedMsg
-      ? "请结合上下文与上面被引用的消息，帮我排查并起草一条自然口语的回复。"
-      : "请结合该会话最近几条聊天记录，帮我排查并起草一条自然口语的回复。");
+    (isReactionTrigger
+      ? "主人给下面这条消息贴了约定触发回复的表情，请结合会话上下文与该消息内容，帮主人查清事实并起草一条自然口语的回复。"
+      : quotedMsg
+        ? "请结合上下文与上面被引用的消息，帮我排查并起草一条自然口语的回复。"
+        : "请结合该会话最近几条聊天记录，帮我排查并起草一条自然口语的回复。");
   const existingHint = existingPendingDraftId
     ? `- 该会话/话题当前已有未处理草稿（draft_id=${existingPendingDraftId}），请直接调用 \`lark_upsert_draft\` 刷新该草稿。`
     : `- 若需要更多前文上下文，请先调用 \`lark_read_messages\` 只读拉取最近消息，再调用 \`lark_upsert_draft\` 提交回复。`;
   const styleSection = settings ? `\n## 语气与风格要求\n${buildReplyStyleGuidance(settings)}\n` : "";
   const samplesXml = buildStyleSamplesXml(styleSamples);
+  const introLine = isReactionTrigger
+    ? `主人在飞书会话「${chatName}」（chat_id=${latest.chatId}, type=${latest.chatType}${latest.anchor ? `, anchor=${latest.anchor}` : ""}）中给目标消息贴了约定表情 \`${cmd.triggerReactionType}\`，主动召唤你回复这条消息：`
+    : `主人在飞书会话「${chatName}」（chat_id=${latest.chatId}, type=${latest.chatType}${latest.anchor ? `, anchor=${latest.anchor}` : ""}）中通过指令前缀 \`${cmd.prefix}\` 主动召唤了你（注意：这是主人给你的指令，不是对方来信）：`;
+  const effectiveReplyMode: ReplyMode = isReactionTrigger
+    ? recommendedReplyMode
+    : quotedMsg
+      ? "quote"
+      : recommendedReplyMode === "quote"
+        ? "direct"
+        : recommendedReplyMode;
 
-  return `主人在飞书会话「${chatName}」（chat_id=${latest.chatId}, type=${latest.chatType}${latest.anchor ? `, anchor=${latest.anchor}` : ""}）中通过指令前缀 \`${cmd.prefix}\` 主动召唤了你（注意：这是主人给你的指令，不是对方来信）：
+  return `${introLine}
 
 <owner_command prefix="${escapeXml(cmd.prefix)}" msg_id="${escapeXml(latest.msgId)}">
 ${escapeXml(instructionText)}
@@ -450,13 +498,13 @@ ${quotedXml}${samplesXml}${styleSection}
 ## 处理要求（务必遵守）
 1. **严格按主人指令办事**：结合当前工作目录的只读能力（代码/文档/白板）和 \`lark_read_messages\` 查清事实后，按主人的意图起草发给对方的回复；不要把主人的指令文本本身原样复述给对方。
 2. **去人机味与颗粒度控制**：\`draftText\` 保持真人飞书口语、简洁自然、说人话结论；不要无故甩完整 URL、参数或过多技术名词（除非主人指令或对方问题明确要求提供技术细节）。
-3. **严禁直接执行 \`lark send\`**！请通过 \`lark_upsert_draft\` 提交回复；由于本次由主人指令前缀主动触发，提交非空 \`draftText\` 后插件将免确认直接发送。
+3. **严禁直接执行 \`lark send\`**！请通过 \`lark_upsert_draft\` 提交回复；由于本次由主人主动触发，提交非空 \`draftText\` 后插件将免确认直接发送。
 4. ${existingHint}
 5. 调用 \`lark_upsert_draft\` 时请传入：
    - \`chatId\`: \`${latest.chatId}\`
    - \`anchor\`: \`${latest.anchor}\`
    - \`latestMsgId\`: \`${targetMsgId}\`
-   - \`replyMode\`: \`${quotedMsg ? "quote" : recommendedReplyMode === "quote" ? "direct" : recommendedReplyMode}\`
+   - \`replyMode\`: \`${effectiveReplyMode}\`
    - \`decision\`: 填 \`"auto_answer"\` + 实际 \`confidence\`
    - \`suggestedAction\`: \`"reply"\`
    - \`draftText\`: 发给对方的真人即时聊天口语回复
@@ -627,6 +675,8 @@ export function matchesMessageTriggerRules(
 export class LarkMessageBridge {
   private cursor: CursorRecord | null = null;
   private scannedId = 0;
+  private scannedReactionId = 0;
+  private reactionCursorInitialized = false;
   private pendingGroups = new Map<string, PendingGroup>();
   private rowInfo = new Map<number, { msgId: string; createTime: number }>();
   private recentBatches = new Map<string, RecentBatchContext>();
@@ -703,6 +753,7 @@ export class LarkMessageBridge {
     reason: string;
     paths: ResolvedPaths;
   }) => Promise<void> | void;
+  private shouldIgnoreReactionTrigger?: (msgId: string, reactionType: string) => boolean;
   private onStatusChange: () => void;
 
   constructor(options: {
@@ -760,6 +811,7 @@ export class LarkMessageBridge {
       reason: string;
       paths: ResolvedPaths;
     }) => Promise<void> | void;
+    shouldIgnoreReactionTrigger?: (msgId: string, reactionType: string) => boolean;
     dispatchToChat: (input: {
       chatId: string;
       chatName: string;
@@ -782,6 +834,7 @@ export class LarkMessageBridge {
     this.preRoute = options.preRoute;
     this.dispatchToSpecificAgent = options.dispatchToSpecificAgent;
     this.onCancelInflight = options.onCancelInflight;
+    this.shouldIgnoreReactionTrigger = options.shouldIgnoreReactionTrigger;
     this.dispatchToChat = options.dispatchToChat;
     this.onStatusChange = options.onStatusChange;
   }
@@ -812,6 +865,8 @@ export class LarkMessageBridge {
     const paths = resolvePaths(this.getSettings());
     this.cursor = null;
     this.scannedId = 0;
+    this.scannedReactionId = 0;
+    this.reactionCursorInitialized = false;
     this.pendingGroups.clear();
     this.rowInfo.clear();
     if (existsSync(paths.cursorPath)) {
@@ -834,6 +889,9 @@ export class LarkMessageBridge {
           lastId: parsed.lastId,
           lastMsgId: String(parsed.lastMsgId ?? ""),
           lastCreateTime: Number(parsed.lastCreateTime ?? 0),
+          ...(typeof parsed.lastReactionId === "number"
+            ? { lastReactionId: parsed.lastReactionId }
+            : {}),
           updatedAt: Number(parsed.updatedAt ?? 0),
         };
       }
@@ -843,11 +901,24 @@ export class LarkMessageBridge {
     return null;
   }
 
-  private saveCursor(cursorPath: string, lastId: number, msgId: string, createTime: number): void {
+  private saveCursor(
+    cursorPath: string,
+    lastId: number,
+    msgId: string,
+    createTime: number,
+    lastReactionId?: number,
+  ): void {
+    const effectiveReactionId =
+      typeof lastReactionId === "number"
+        ? lastReactionId
+        : this.reactionCursorInitialized
+          ? this.scannedReactionId
+          : this.cursor?.lastReactionId;
     const record: CursorRecord = {
       lastId,
       lastMsgId: msgId,
       lastCreateTime: createTime,
+      ...(typeof effectiveReactionId === "number" ? { lastReactionId: effectiveReactionId } : {}),
       updatedAt: Math.floor(Date.now() / 1000),
     };
     this.cursor = record;
@@ -951,6 +1022,7 @@ export class LarkMessageBridge {
     if (!this.cursor) return;
     let minPendingId = Number.POSITIVE_INFINITY;
     for (const group of this.pendingGroups.values()) {
+      if (group.selfCommand?.triggerReactionType) continue;
       for (const msg of group.msgs) {
         if (msg.id < minPendingId) minPendingId = msg.id;
       }
@@ -1017,16 +1089,38 @@ export class LarkMessageBridge {
         if (loaded) {
           this.cursor = loaded;
           this.scannedId = loaded.lastId;
+          if (typeof loaded.lastReactionId === "number") {
+            this.scannedReactionId = loaded.lastReactionId;
+            this.reactionCursorInitialized = true;
+          }
         } else {
           const latest = queryLatestRow(paths.dbPath);
           if (!latest) return;
-          this.saveCursor(paths.cursorPath, latest.id, latest.msgId, latest.createTime);
+          const latestReactionId = queryLatestReactionEventId(paths.dbPath);
+          this.scannedReactionId = latestReactionId;
+          this.reactionCursorInitialized = true;
+          this.saveCursor(paths.cursorPath, latest.id, latest.msgId, latest.createTime, latestReactionId);
           this.scannedId = latest.id;
           console.log(
-            `[lark-inbox] initialized cursor to latest row id=${latest.id}, skipping historical messages`,
+            `[lark-inbox] initialized cursor to latest row id=${latest.id} (reactionId=${latestReactionId}), skipping historical messages`,
           );
           this.onStatusChange();
           return;
+        }
+      }
+
+      if (!this.reactionCursorInitialized) {
+        const latestReactionId = queryLatestReactionEventId(paths.dbPath);
+        this.scannedReactionId = latestReactionId;
+        this.reactionCursorInitialized = true;
+        if (this.cursor) {
+          this.saveCursor(
+            paths.cursorPath,
+            this.cursor.lastId,
+            this.cursor.lastMsgId,
+            this.cursor.lastCreateTime,
+            latestReactionId,
+          );
         }
       }
 
@@ -1246,6 +1340,75 @@ export class LarkMessageBridge {
         }
       }
 
+      // Scan owner reaction events (e.g. reacting with [在做了] / OnIt triggers AI reply to that message)
+      const newReactions = queryNewReactionEvents(paths.dbPath, this.scannedReactionId, 100);
+      if (newReactions.length > 0) {
+        for (const ev of newReactions) {
+          this.scannedReactionId = ev.id;
+          if (!settings.reactionTriggerEnabled) continue;
+          if (ev.isCancelled) continue;
+          if (!ev.msgId || !ev.reactionType) continue;
+          if (ev.createTime > 0 && nowSec - ev.createTime > STALE_SECONDS) continue;
+          if (acct.userId && ev.userId && ev.userId !== acct.userId) continue;
+          if (!matchReactionTriggerEmoji(ev.reactionType, settings.reactionTriggerEmojis)) continue;
+          if (this.shouldIgnoreReactionTrigger?.(ev.msgId, ev.reactionType)) continue;
+
+          const targetMsg = readRawMessageById(paths.dbPath, ev.msgId, acct.userId, this.myNames);
+          if (!targetMsg) {
+            console.warn(
+              `[lark-inbox] reaction trigger +${ev.reactionType} on msg=${ev.msgId} skipped: message not found in local DB`,
+            );
+            continue;
+          }
+          if (targetMsg.msgType === 6 || SYSTEM_SENDER_IDS.has(targetMsg.senderId)) continue;
+          // Guard against reacting to our own /ai command message (e.g. plugin's OnIt echo)
+          const targetIsOwn =
+            (Boolean(acct.userId) && targetMsg.senderId === acct.userId) || targetMsg.direction === "out";
+          if (
+            targetIsOwn &&
+            matchSelfCommandPrefix(targetMsg.content, settings.selfCommandPrefixes).matched
+          ) {
+            continue;
+          }
+
+          const reactionKey = `${makeGroupKey(targetMsg.chatId, targetMsg.anchor)}::react:${targetMsg.msgId}`;
+          if (this.pendingGroups.has(reactionKey)) continue;
+
+          const reactionCmd: PendingSelfCommand = {
+            prefix: `[表情:${ev.reactionType}]`,
+            instruction: "",
+            quotedMsgId: targetMsg.msgId,
+            commandMsgId: targetMsg.msgId,
+            triggerReactionType: ev.reactionType,
+          };
+          this.pendingGroups.set(reactionKey, {
+            key: reactionKey,
+            chatId: targetMsg.chatId,
+            anchor: targetMsg.anchor,
+            msgs: [targetMsg],
+            firstSeenAt: nowSec,
+            lastSeenAt: nowSec,
+            followUpReason: null,
+            matchedInquiry: null,
+            selfCommand: reactionCmd,
+            isOwnerSelfTrigger: false,
+          });
+          console.log(
+            `[lark-inbox] reaction trigger +${ev.reactionType} queued for msg=${targetMsg.msgId} in ${targetMsg.chatName || targetMsg.chatId}`,
+          );
+        }
+
+        if (this.cursor) {
+          this.saveCursor(
+            paths.cursorPath,
+            this.cursor.lastId,
+            this.cursor.lastMsgId,
+            this.cursor.lastCreateTime,
+            this.scannedReactionId,
+          );
+        }
+      }
+
       await this.flushPending(settings, paths, forceFlush);
       this.lastError = null;
     } catch (err) {
@@ -1273,7 +1436,10 @@ export class LarkMessageBridge {
       .sort((a, b) => a.msgs[0].id - b.msgs[0].id);
 
     for (const group of dueGroups) {
-      const allStale = !force && group.msgs.every((m) => m.createTime > 0 && nowSec - m.createTime > STALE_SECONDS);
+      const allStale =
+        !force &&
+        !group.selfCommand &&
+        group.msgs.every((m) => m.createTime > 0 && nowSec - m.createTime > STALE_SECONDS);
       if (allStale) {
         this.pendingGroups.delete(group.key);
         continue;
@@ -1289,13 +1455,17 @@ export class LarkMessageBridge {
       const quotedMsg = group.selfCommand?.quotedMsgId
         ? readMessageById(paths.dbPath, group.selfCommand.quotedMsgId)
         : null;
-      const recommendedReplyMode: ReplyMode = group.selfCommand
-        ? quotedMsg
-          ? "quote"
-          : baseReplyMode === "quote"
-            ? "direct"
-            : baseReplyMode
-        : baseReplyMode;
+      const recommendedReplyMode: ReplyMode = group.selfCommand?.triggerReactionType
+        ? latest.chatType === "topic_group" && latest.anchor
+          ? "thread"
+          : "quote"
+        : group.selfCommand
+          ? quotedMsg
+            ? "quote"
+            : baseReplyMode === "quote"
+              ? "direct"
+              : baseReplyMode
+          : baseReplyMode;
 
       const batchMessages: IncomingMessage[] = group.msgs.map((m) => ({
         msgId: m.msgId,
@@ -1316,8 +1486,9 @@ export class LarkMessageBridge {
         });
       }
 
+      const baseGroupKey = makeGroupKey(latest.chatId, latest.anchor);
       const batchContext: RecentBatchContext = {
-        groupKey: group.key,
+        groupKey: baseGroupKey,
         chatId: latest.chatId,
         chatName: latest.chatName || latest.chatId,
         chatType: latest.chatType,
@@ -1328,8 +1499,11 @@ export class LarkMessageBridge {
         dispatchedAt: Date.now(),
         isSelfCommand: Boolean(group.selfCommand),
         ...(group.selfCommand?.commandMsgId ? { selfCommandMsgId: group.selfCommand.commandMsgId } : {}),
+        ...(group.selfCommand?.triggerReactionType
+          ? { selfCommandTriggerReaction: group.selfCommand.triggerReactionType }
+          : {}),
       };
-      this.recentBatches.set(group.key, batchContext);
+      this.recentBatches.set(baseGroupKey, batchContext);
 
       // Route replies to an outbound cross-session inquiry straight back to the originating session!
       if (group.matchedInquiry && this.dispatchToInquiry) {

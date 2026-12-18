@@ -164,6 +164,8 @@ function SettingsEditor({
     triggerKeywords: settings.values.triggerKeywords,
     myDisplayNames: settings.values.myDisplayNames,
     selfCommandPrefixes: settings.values.selfCommandPrefixes,
+    reactionTriggerEmojis: settings.values.reactionTriggerEmojis,
+    reactionTriggerDoneEmoji: settings.values.reactionTriggerDoneEmoji,
     botAllowSenders: settings.values.botAllowSenders,
     peerAiSignatureKeywords: settings.values.peerAiSignatureKeywords,
     autoReplyKeywords: settings.values.autoReplyKeywords,
@@ -198,6 +200,8 @@ function SettingsEditor({
       triggerKeywords: textDraft.triggerKeywords,
       myDisplayNames: textDraft.myDisplayNames,
       selfCommandPrefixes: textDraft.selfCommandPrefixes,
+      reactionTriggerEmojis: textDraft.reactionTriggerEmojis,
+      reactionTriggerDoneEmoji: textDraft.reactionTriggerDoneEmoji.trim() || "DONE",
       botAllowSenders: textDraft.botAllowSenders,
       peerAiSignatureKeywords: textDraft.peerAiSignatureKeywords,
       autoReplyKeywords: textDraft.autoReplyKeywords,
@@ -217,6 +221,8 @@ function SettingsEditor({
       p.triggerKeywords !== settings.values.triggerKeywords ||
       p.myDisplayNames !== settings.values.myDisplayNames ||
       p.selfCommandPrefixes !== settings.values.selfCommandPrefixes ||
+      p.reactionTriggerEmojis !== settings.values.reactionTriggerEmojis ||
+      p.reactionTriggerDoneEmoji !== settings.values.reactionTriggerDoneEmoji ||
       p.botAllowSenders !== settings.values.botAllowSenders ||
       p.peerAiSignatureKeywords !== settings.values.peerAiSignatureKeywords ||
       p.autoReplyKeywords !== settings.values.autoReplyKeywords ||
@@ -911,6 +917,34 @@ function SettingsEditor({
               disabled={settings.saving}
               onValueChange={(selfCommandAutoRecall) => void patch({ selfCommandAutoRecall })}
             />
+          ) : null}
+          <SettingsSwitch
+            label="贴约定表情触发 AI 回复"
+            value={settings.values.reactionTriggerEnabled}
+            disabled={settings.saving}
+            onValueChange={(reactionTriggerEnabled) => void patch({ reactionTriggerEnabled })}
+          />
+          {settings.values.reactionTriggerEnabled ? (
+            <>
+              <SettingsInput
+                label="触发回复的表情（逗号分隔，默认 OnIt）"
+                hint="任意群聊/单聊给消息贴此表情即触发 AI 回复（OnIt = 飞书「在做了」）"
+                initialValue={textDraft.reactionTriggerEmojis}
+                placeholder="OnIt"
+                onChangeText={(reactionTriggerEmojis) =>
+                  setTextDraft((d) => ({ ...d, reactionTriggerEmojis }))
+                }
+              />
+              <SettingsInput
+                label="回复完成后替换成的表情（默认 DONE）"
+                hint="AI 回复完成后自动移除触发表情并贴上此表情"
+                initialValue={textDraft.reactionTriggerDoneEmoji}
+                placeholder="DONE"
+                onChangeText={(reactionTriggerDoneEmoji) =>
+                  setTextDraft((d) => ({ ...d, reactionTriggerDoneEmoji }))
+                }
+              />
+            </>
           ) : null}
           {settings.values.includeChats.trim() ? (
             <SettingsAction

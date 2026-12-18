@@ -493,15 +493,21 @@ export default function contribute(server: PluginServerContext) {
         agentId: existingAgentId,
         isSelfCommand: Boolean(batch.isSelfCommand),
       });
-      if (batch.isSelfCommand && batch.selfCommandMsgId && !settings.selfCommandAutoRecall) {
-        processingDraftToSelfCmdMsg.set(item.id, batch.selfCommandMsgId);
-        void selfCommandReactions.markProcessing({
-          msgId: batch.selfCommandMsgId,
-          groupKey: batch.groupKey,
-          agentId: existingAgentId,
-          paths: resolvePaths(settings),
-          region: settings.region,
-        });
+      if (batch.isSelfCommand && batch.selfCommandMsgId) {
+        const isReactionTrigger = Boolean(batch.selfCommandTriggerReaction);
+        if (isReactionTrigger || !settings.selfCommandAutoRecall) {
+          processingDraftToSelfCmdMsg.set(item.id, batch.selfCommandMsgId);
+          void selfCommandReactions.markProcessing({
+            msgId: batch.selfCommandMsgId,
+            groupKey: batch.groupKey,
+            agentId: existingAgentId,
+            paths: resolvePaths(settings),
+            region: settings.region,
+            processingReaction: batch.selfCommandTriggerReaction || undefined,
+            doneReaction: isReactionTrigger ? settings.reactionTriggerDoneEmoji || undefined : undefined,
+            skipAddProcessingReaction: isReactionTrigger,
+          });
+        }
       }
       return item.id;
     },
@@ -521,6 +527,9 @@ export default function contribute(server: PluginServerContext) {
         }
       }
     },
+    shouldIgnoreReactionTrigger: (msgId, reactionType) =>
+      selfCommandReactions.hasActive(msgId) ||
+      selfCommandReactions.isPluginAddedReaction(msgId, reactionType),
     onOwnerManualReply: ({ chatId, anchor, parentId }) => {
       const res = store.dismissSupersededByOwnerReplyDetailed(chatId, anchor, parentId);
       if (res.cancelledProcessingAgentIds.length > 0) {
