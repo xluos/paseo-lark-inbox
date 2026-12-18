@@ -1362,3 +1362,130 @@ export function readRawMessageById(
     db.close();
   }
 }
+
+export interface SurroundingMessageItem {
+  msgId: string;
+  senderId: string;
+  senderName: string;
+  direction: string;
+  content: string;
+  createTime: number;
+  relation: "before" | "after";
+}
+
+export function readSurroundingMessages(
+  dbPath: string,
+  chatId: string,
+  anchor: string,
+  targetMsgId: string,
+  beforeCount = 5,
+  afterCount = 5,
+): SurroundingMessageItem[] {
+  const cid = chatId.trim();
+  const mid = targetMsgId.trim();
+  if (!existsSync(dbPath) || !cid || !mid) return [];
+
+  const db = openReadOnly(dbPath);
+  try {
+    const targetRow = db
+      .prepare(
+        `SELECT id, create_time, position
+         FROM messages
+         WHERE chat_id = ? AND msg_id = ?
+         ORDER BY position DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(cid, mid) as { id?: number; create_time?: number; position?: number } | undefined;
+    if (!targetRow) return [];
+
+    const targetId = Number(targetRow.id ?? 0);
+    const targetTime = Number(targetRow.create_time ?? 0);
+    const targetPos = Number(targetRow.position ?? 0);
+    const anchorTrimmed = anchor.trim();
+    const anchorClause = anchorTrimmed ? "AND anchor = ?" : "";
+    const anchorArgs = anchorTrimmed ? [anchorTrimmed] : [];
+
+    // Prefer position when available; fall back to (create_time, id)
+    const beforeSql =
+      targetPos > 0
+        ? `SELECT msg_id, sender_id, sender_name, direction, content, create_time
+           FROM messages
+           WHERE chat_id = ? ${anchorClause}
+             AND msg_id != ?
+             AND COALESCE(msg_type, 0) != 6
+             AND (position > 0 AND position < ? OR (position = 0 AND (create_time < ? OR (create_time = ? AND id < ?))))
+           ORDER BY create_time DESC, position DESC, id DESC
+           LIMIT ?`
+        : `SELECT msg_id, sender_id, sender_name, direction, content, create_time
+           FROM messages
+           WHERE chat_id = ? ${anchorClause}
+             AND msg_id != ?
+             AND COALESCE(msg_type, 0) != 6
+             AND (create_time < ? OR (create_time = ? AND id < ?))
+           ORDER BY create_time DESC, id DESC
+           LIMIT ?`;
+
+    const afterSql =
+      targetPos > 0
+        ? `SELECT msg_id, sender_id, sender_name, direction, content, create_time
+           FROM messages
+           WHERE chat_id = ? ${anchorClause}
+             AND msg_id != ?
+             AND COALESCE(msg_type, 0) != 6
+             AND (position > ? OR (position = 0 AND (create_time > ? OR (create_time = ? AND id > ?))))
+           ORDER BY create_time ASC, position ASC, id ASC
+           LIMIT ?`
+        : `SELECT msg_id, sender_id, sender_name, direction, content, create_time
+           FROM messages
+           WHERE chat_id = ? ${anchorClause}
+             AND msg_id != ?
+             AND COALESCE(msg_type, 0) != 6
+             AND (create_time > ? OR (create_time = ? AND id > ?))
+           ORDER BY create_time ASC, id ASC
+           LIMIT ?`;
+
+    const beforeRows =
+      beforeCount > 0
+        ? ((targetPos > 0
+            ? db
+                .prepare(beforeSql)
+                .all(cid, ...anchorArgs, mid, targetPos, targetTime, targetTime, targetId, beforeCount)
+            : db
+                .prepare(beforeSql)
+                .all(cid, ...anchorArgs, mid, targetTime, targetTime, targetId, beforeCount)) as Array<
+            Record<string, unknown>
+          >)
+        : [];
+    const afterRows =
+      afterCount > 0
+        ? ((targetPos > 0
+            ? db
+                .prepare(afterSql)
+                .all(cid, ...anchorArgs, mid, targetPos, targetTime, targetTime, targetId, afterCount)
+            : db
+                .prepare(afterSql)
+                .all(cid, ...anchorArgs, mid, targetTime, targetTime, targetId, afterCount)) as Array<
+            Record<string, unknown>
+          >)
+        : [];
+
+    const toItem = (r: Record<string, unknown>, relation: "before" | "after"): SurroundingMessageItem => ({
+      msgId: String(r.msg_id ?? ""),
+      senderId: String(r.sender_id ?? ""),
+      senderName: String(r.sender_name ?? ""),
+      direction: String(r.direction ?? "in"),
+      content: String(r.content ?? ""),
+      createTime: Number(r.create_time ?? 0),
+      relation,
+    });
+
+    return [
+      ...beforeRows.reverse().map((r) => toItem(r, "before")),
+      ...afterRows.map((r) => toItem(r, "after")),
+    ];
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}

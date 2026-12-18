@@ -74,18 +74,20 @@ afterEach(() => {
 });
 
 describe("reaction-triggered AI reply", () => {
-  it("matches configured emoji codes case-insensitively and supports Chinese alias [在做了]", () => {
-    assert.equal(matchReactionTriggerEmoji("OnIt", "OnIt"), true);
-    assert.equal(matchReactionTriggerEmoji("onit", "OnIt"), true);
+  it("matches configured emoji codes case-insensitively and supports Chinese aliases [稍等]/[在做了]", () => {
+    assert.equal(matchReactionTriggerEmoji("OneSecond", "OneSecond"), true);
+    assert.equal(matchReactionTriggerEmoji("onesecond", "OneSecond"), true);
+    assert.equal(matchReactionTriggerEmoji("OneSecond", "稍等"), true);
+    assert.equal(matchReactionTriggerEmoji("OneSecond", "[稍等], Thinking"), true);
     assert.equal(matchReactionTriggerEmoji("OnIt", "在做了"), true);
-    assert.equal(matchReactionTriggerEmoji("OnIt", "[在做了], Thinking"), true);
-    assert.equal(matchReactionTriggerEmoji("Thinking", "OnIt, Thinking"), true);
-    assert.equal(matchReactionTriggerEmoji("OK", "OnIt"), false);
+    assert.equal(matchReactionTriggerEmoji("Thinking", "OneSecond, Thinking"), true);
+    assert.equal(matchReactionTriggerEmoji("OK", "OneSecond"), false);
   });
 
-  it("switches user-added trigger emoji to DONE on completion without re-adding trigger emoji", async () => {
+  it("transitions reaction: user [稍等](OneSecond) -> AI [在做了](OnIt) -> AI [DONE]", async () => {
     const dir = createTempDir();
     const settings = larkInboxSettings.schema.parse({ larkxHome: dir });
+    assert.equal(settings.reactionTriggerEmojis, "OneSecond");
     const paths = resolvePaths(settings);
 
     const calls: Array<{ op: "add" | "remove"; msgId: string; emoji: string }> = [];
@@ -100,29 +102,35 @@ describe("reaction-triggered AI reply", () => {
       },
     });
 
-    // Reaction trigger: user already added OnIt, so skipAddProcessingReaction=true
+    // 1. User reacted with OneSecond ([稍等]) -> AI removes OneSecond and adds OnIt ([在做了])
     await tracker.markProcessing({
       msgId: "msg_target_1",
       groupKey: "chat_1::root",
       agentId: "agent_1",
       paths,
       region: "feishu",
-      processingReaction: "OnIt",
+      triggerReaction: "OneSecond",
       doneReaction: "DONE",
-      skipAddProcessingReaction: true,
     });
-    assert.equal(calls.length, 0);
+    assert.deepEqual(calls, [
+      { op: "remove", msgId: "msg_target_1", emoji: "OneSecond" },
+      { op: "add", msgId: "msg_target_1", emoji: "OnIt" },
+    ]);
     assert.equal(tracker.hasActive("msg_target_1"), true);
+    assert.equal(tracker.isPluginAddedReaction("msg_target_1", "OnIt"), true);
 
+    // 2. AI finishes reply -> removes OnIt and adds DONE
     await tracker.markDoneByMsgId("msg_target_1", paths, "feishu");
     assert.deepEqual(calls, [
+      { op: "remove", msgId: "msg_target_1", emoji: "OneSecond" },
+      { op: "add", msgId: "msg_target_1", emoji: "OnIt" },
       { op: "remove", msgId: "msg_target_1", emoji: "OnIt" },
       { op: "add", msgId: "msg_target_1", emoji: "DONE" },
     ]);
     assert.equal(tracker.isPluginAddedReaction("msg_target_1", "DONE"), true);
   });
 
-  it("triggers AI reply when owner reacts with configured emoji to any message (including older ones) and ignores non-owner/cancelled/plugin-added reactions", async () => {
+  it("triggers AI reply with before/after surrounding context when owner reacts with [稍等](OneSecond)", async () => {
     const dir = createTempDir();
     const nowSec = Math.floor(Date.now() / 1000);
     const ownerUid = "6908543106031845378";
@@ -135,21 +143,25 @@ describe("reaction-triggered AI reply", () => {
 
     const dbPath = path.join(dir, "messages.db");
     const db = setupTestDb(dbPath);
-    // Insert an older message (1 hour ago) in a non-whitelisted group without @me
-    db.prepare(
+    const insertMsg = db.prepare(
       `INSERT INTO messages (msg_id, chat_id, chat_name, chat_type, scope, anchor, sender_id, sender_name, content, position, create_time, direction)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run("msg_old_1", "chat_any_grp", "测试群", 2, "chat", "", "peer_1", "李四", "这个线上报错帮看下", 10, nowSec - 3600, "in");
+    );
+    // Insert surrounding messages (before & after the 1-hour-old target message)
+    insertMsg.run("msg_before_1", "chat_any_grp", "测试群", 2, "chat", "", "peer_1", "李四", "刚发布了新版", 9, nowSec - 3610, "in");
+    insertMsg.run("msg_old_1", "chat_any_grp", "测试群", 2, "chat", "", "peer_1", "李四", "这个线上报错帮看下", 10, nowSec - 3600, "in");
+    insertMsg.run("msg_after_1", "chat_any_grp", "测试群", 2, "chat", "", "peer_2", "王五", "补充一下，报错只在灰度泳道出现", 11, nowSec - 3590, "in");
+
     // Insert a historical reaction before cursor initialization (should be skipped)
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run("msg_old_1", ownerUid, "OnIt", 0, (nowSec - 10) * 1e9, nowSec - 10);
+    ).run("msg_old_1", ownerUid, "OneSecond", 0, (nowSec - 10) * 1e9, nowSec - 10);
 
     const settings = larkInboxSettings.schema.parse({
       larkxHome: dir,
       reactionTriggerEnabled: true,
-      reactionTriggerEmojis: "OnIt",
+      reactionTriggerEmojis: "OneSecond",
       reactionTriggerDoneEmoji: "DONE",
       triggerGroupAtOnly: true,
       debounceSeconds: 0,
@@ -157,7 +169,7 @@ describe("reaction-triggered AI reply", () => {
 
     const dispatched: Array<{ batch: RecentBatchContext; prompt: string }> = [];
     let lastBatch: RecentBatchContext | null = null;
-    const pluginIgnored = new Set<string>(["msg_plugin_added::OnIt"]);
+    const pluginIgnored = new Set<string>(["msg_plugin_added::OneSecond"]);
 
     const bridge = new LarkMessageBridge({
       getSettings: () => settings,
@@ -180,16 +192,16 @@ describe("reaction-triggered AI reply", () => {
     assert.equal(dispatched.length, 0);
 
     // Insert reactions that should NOT trigger:
-    // 1. Different user adds OnIt
+    // 1. Different user adds OneSecond
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run("msg_old_1", "peer_1", "OnIt", 0, nowSec * 1e9, nowSec);
-    // 2. Owner cancels OnIt
+    ).run("msg_old_1", "peer_1", "OneSecond", 0, nowSec * 1e9, nowSec);
+    // 2. Owner cancels OneSecond
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run("msg_old_1", ownerUid, "OnIt", 1, nowSec * 1e9, nowSec);
+    ).run("msg_old_1", ownerUid, "OneSecond", 1, nowSec * 1e9, nowSec);
     // 3. Owner adds non-configured emoji OK
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
@@ -199,26 +211,30 @@ describe("reaction-triggered AI reply", () => {
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run("msg_plugin_added", ownerUid, "OnIt", 0, nowSec * 1e9, nowSec);
+    ).run("msg_plugin_added", ownerUid, "OneSecond", 0, nowSec * 1e9, nowSec);
 
     await bridge.pollOnce(true);
     assert.equal(dispatched.length, 0);
 
-    // Now owner adds OnIt to the 1-hour-old group message -> MUST trigger!
+    // Now owner adds OneSecond ([稍等]) to the 1-hour-old group message -> MUST trigger with surrounding context!
     db.prepare(
       `INSERT INTO reaction_events (msg_id, user_id, reaction_type, is_cancelled, update_time_ns, create_time)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run("msg_old_1", ownerUid, "OnIt", 0, (nowSec + 1) * 1e9, nowSec + 1);
+    ).run("msg_old_1", ownerUid, "OneSecond", 0, (nowSec + 1) * 1e9, nowSec + 1);
 
     await bridge.pollOnce(true);
     assert.equal(dispatched.length, 1);
     assert.equal(dispatched[0].batch.isSelfCommand, true);
     assert.equal(dispatched[0].batch.selfCommandMsgId, "msg_old_1");
-    assert.equal(dispatched[0].batch.selfCommandTriggerReaction, "OnIt");
+    assert.equal(dispatched[0].batch.selfCommandTriggerReaction, "OneSecond");
     assert.equal(dispatched[0].batch.latestMsgId, "msg_old_1");
     assert.equal(dispatched[0].batch.recommendedReplyMode, "quote");
-    assert.match(dispatched[0].prompt, /约定表情 `OnIt`/);
+    assert.match(dispatched[0].prompt, /约定表情 `OneSecond`/);
     assert.match(dispatched[0].prompt, /这个线上报错帮看下/);
+    // Surrounding before & after messages are directly inlined into prompt!
+    assert.match(dispatched[0].prompt, /<surrounding_context before="1" after="1">/);
+    assert.match(dispatched[0].prompt, /刚发布了新版/);
+    assert.match(dispatched[0].prompt, /报错只在灰度泳道出现/);
 
     db.close();
   });

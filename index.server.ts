@@ -503,9 +503,8 @@ export default function contribute(server: PluginServerContext) {
             agentId: existingAgentId,
             paths: resolvePaths(settings),
             region: settings.region,
-            processingReaction: batch.selfCommandTriggerReaction || undefined,
+            ...(isReactionTrigger ? { triggerReaction: batch.selfCommandTriggerReaction } : {}),
             doneReaction: isReactionTrigger ? settings.reactionTriggerDoneEmoji || undefined : undefined,
-            skipAddProcessingReaction: isReactionTrigger,
           });
         }
       }

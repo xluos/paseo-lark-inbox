@@ -927,10 +927,10 @@ function SettingsEditor({
           {settings.values.reactionTriggerEnabled ? (
             <>
               <SettingsInput
-                label="触发回复的表情（逗号分隔，默认 OnIt）"
-                hint="任意群聊/单聊给消息贴此表情即触发 AI 回复（OnIt = 飞书「在做了」）"
+                label="触发回复的表情（逗号分隔，默认 OneSecond）"
+                hint="任意群聊/单聊给消息贴此表情（OneSecond = 飞书「稍等」）→ AI 接单改为「在做了」→ 完成后改为 DONE"
                 initialValue={textDraft.reactionTriggerEmojis}
-                placeholder="OnIt"
+                placeholder="OneSecond"
                 onChangeText={(reactionTriggerEmojis) =>
                   setTextDraft((d) => ({ ...d, reactionTriggerEmojis }))
                 }

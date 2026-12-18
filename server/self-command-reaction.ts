@@ -81,12 +81,14 @@ export class SelfCommandReactionTracker {
     agentId?: string;
     paths: ResolvedPaths;
     region: string;
+    triggerReaction?: string;
     processingReaction?: string;
     doneReaction?: string;
     skipAddProcessingReaction?: boolean;
   }): Promise<void> {
     const msgId = params.msgId.trim();
     if (!msgId) return;
+    const triggerReaction = params.triggerReaction?.trim() || "";
     const processingReaction = params.processingReaction?.trim() || SELF_COMMAND_PROCESSING_REACTION;
     const doneReaction = params.doneReaction?.trim() || SELF_COMMAND_DONE_REACTION;
     const entry: TrackedSelfCommand = {
@@ -101,6 +103,15 @@ export class SelfCommandReactionTracker {
     if (entry.groupKey) this.byGroupKey.set(entry.groupKey, msgId);
     if (entry.agentId) this.byAgentId.set(entry.agentId, msgId);
 
+    if (
+      triggerReaction &&
+      triggerReaction.toLowerCase() !== processingReaction.toLowerCase()
+    ) {
+      await this.ops
+        .removeReaction(params.paths, params.region, msgId, triggerReaction)
+        .catch(() => {});
+    }
+
     if (params.skipAddProcessingReaction) {
       return;
     }
@@ -114,7 +125,7 @@ export class SelfCommandReactionTracker {
     );
     if (!res.ok) {
       console.warn(
-        `[lark-inbox] failed to add ${processingReaction} reaction to /ai msg ${msgId}: ${res.output}`,
+        `[lark-inbox] failed to add ${processingReaction} reaction to msg ${msgId}: ${res.output}`,
       );
     }
   }

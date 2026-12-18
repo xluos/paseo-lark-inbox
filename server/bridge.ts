@@ -28,10 +28,12 @@ import {
   readMessageById,
   readOwnerStyleSamples,
   readRawMessageById,
+  readSurroundingMessages,
   type GroupFollowUpReason,
   type OwnerStyleSamples,
   type QuotedMessageSummary,
   type RawLarkMessage,
+  type SurroundingMessageItem,
 } from "./sqlite-reader";
 import { makeGroupKey, type GroupAutoReplyState } from "./store";
 import { buildReplyStyleGuidance } from "./tools";
@@ -51,6 +53,8 @@ interface CursorRecord {
 }
 
 const REACTION_EMOJI_ALIASES: Record<string, string> = {
+  稍等: "onesecond",
+  等一下: "onesecond",
   在做了: "onit",
   完成: "done",
   已完成: "done",
@@ -459,12 +463,26 @@ export function buildSelfCommandPrompt(
   quotedMsg: QuotedMessageSummary | null,
   settings?: Pick<LarkInboxSettings, "replyTone" | "replyStylePrompt"> & Partial<LarkInboxSettings>,
   styleSamples?: OwnerStyleSamples,
+  surroundingMessages?: SurroundingMessageItem[],
 ): string {
   const chatName = latest.chatName || latest.chatId;
   const targetMsgId = quotedMsg?.msgId || latest.msgId;
   const quotedXml = quotedMsg
     ? `\n<quoted_message msg_id="${escapeXml(quotedMsg.msgId)}">\n  <sender id="${escapeXml(quotedMsg.senderId)}" name="${escapeXml(quotedMsg.senderName || quotedMsg.senderId)}"/>\n  <timestamp unix="${quotedMsg.createTime}">${escapeXml(formatUnixSec(quotedMsg.createTime))}</timestamp>\n  <content>${escapeXml(quotedMsg.content)}</content>\n</quoted_message>\n`
     : "";
+  const surrounding = (surroundingMessages ?? []).filter((m) => m.msgId !== targetMsgId);
+  const beforeCount = surrounding.filter((m) => m.relation === "before").length;
+  const afterCount = surrounding.filter((m) => m.relation === "after").length;
+  const surroundingXml =
+    surrounding.length > 0
+      ? `\n<surrounding_context before="${beforeCount}" after="${afterCount}">\n${surrounding
+          .map((m) => {
+            const posLabel = m.relation === "before" ? "前文" : "后文";
+            const role = m.direction === "out" ? "主人" : m.senderName || m.senderId;
+            return `  <msg relation="${m.relation}" label="${posLabel}" msg_id="${escapeXml(m.msgId)}" sender="${escapeXml(role)}" time="${escapeXml(formatUnixSec(m.createTime))}">${escapeXml(m.content)}</msg>`;
+          })
+          .join("\n")}\n</surrounding_context>\n`
+      : "";
   const isReactionTrigger = Boolean(cmd.triggerReactionType);
   const instructionText =
     cmd.instruction ||
@@ -494,7 +512,7 @@ export function buildSelfCommandPrompt(
 <owner_command prefix="${escapeXml(cmd.prefix)}" msg_id="${escapeXml(latest.msgId)}">
 ${escapeXml(instructionText)}
 </owner_command>
-${quotedXml}${samplesXml}${styleSection}
+${quotedXml}${surroundingXml}${samplesXml}${styleSection}
 ## 处理要求（务必遵守）
 1. **严格按主人指令办事**：结合当前工作目录的只读能力（代码/文档/白板）和 \`lark_read_messages\` 查清事实后，按主人的意图起草发给对方的回复；不要把主人的指令文本本身原样复述给对方。
 2. **去人机味与颗粒度控制**：\`draftText\` 保持真人飞书口语、简洁自然、说人话结论；不要无故甩完整 URL、参数或过多技术名词（除非主人指令或对方问题明确要求提供技术细节）。
@@ -1640,6 +1658,16 @@ export class LarkMessageBridge {
           })
         : undefined;
       const groupState = this.getGroupAutoReplyState?.(latest.chatId, latest.anchor);
+      const surroundingMessages = group.selfCommand
+        ? readSurroundingMessages(
+            paths.dbPath,
+            latest.chatId,
+            latest.anchor,
+            quotedMsg?.msgId || latest.msgId,
+            5,
+            5,
+          )
+        : undefined;
       const prompt = group.selfCommand
         ? buildSelfCommandPrompt(
             latest,
@@ -1649,6 +1677,7 @@ export class LarkMessageBridge {
             quotedMsg,
             settings,
             styleSamples,
+            surroundingMessages,
           )
         : buildHandoffPrompt(
             group.msgs,

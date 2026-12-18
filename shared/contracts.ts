@@ -125,7 +125,7 @@ export const larkInboxSettings = defineSettings({
     selfCommandPrefixes: z.string().default("/ai"),
     selfCommandAutoRecall: z.boolean().default(false),
     reactionTriggerEnabled: z.boolean().default(true),
-    reactionTriggerEmojis: z.string().default("OnIt"),
+    reactionTriggerEmojis: z.string().default("OneSecond"),
     reactionTriggerDoneEmoji: z.string().trim().default("DONE"),
     includeBots: z.boolean().default(false),
     botAllowSenders: z.string().default(""),
