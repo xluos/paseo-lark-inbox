@@ -284,6 +284,107 @@ describe("ChatAgentRouter.promoteChatToForeground", () => {
     assert.equal(createdCalls[0].cwd, customDir);
   });
 
+  it("explicitly creates a titled foreground workspace so workspace and tab titles stay in sync", async () => {
+    const larkxHome = makeTempDir("lark-promote-titled-home-");
+    const workDir = makeTempDir("lark-promote-titled-work-");
+    const settings = makeSettings(larkxHome, workDir);
+    const paths = resolvePaths(settings);
+
+    const workspaceCreateCalls: Array<{
+      source?: { kind: string; path?: string };
+      title?: string;
+      background?: boolean;
+    }> = [];
+    const workspaceAgentCreateCalls: CreatedAgentCall[] = [];
+
+    const { fakePaseo, createdCalls } = makeFakePaseo({});
+    (fakePaseo as unknown as Record<string, unknown>).workspaces = {
+      create: async (opts: {
+        source?: { kind: string; path?: string };
+        title?: string;
+        background?: boolean;
+      }) => {
+        workspaceCreateCalls.push(opts);
+        return {
+          id: "wks-titled-1",
+          agents: {
+            create: async (agentOpts: CreatedAgentCall) => {
+              workspaceAgentCreateCalls.push(agentOpts);
+              return { id: "agent-ws-1", workspaceId: "wks-titled-1" };
+            },
+          },
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        };
+      },
+    };
+
+    const router = new ChatAgentRouter(paths.chatAgentsPath);
+    router.attachPaseo(fakePaseo);
+
+    const promoted = await router.promoteChatToForeground({
+      chatId: "chat-titled",
+      chatName: "苏建誉",
+      title: "跟进 · 苏建誉",
+      bindChat: true,
+      settings,
+      paths,
+    });
+
+    assert.equal(promoted.ok, true);
+    assert.equal(promoted.agentId, "agent-ws-1");
+    assert.equal(promoted.title, "跟进 · 苏建誉");
+    assert.equal(promoted.workspaceId, null);
+    assert.equal(createdCalls.length, 0);
+    assert.equal(workspaceCreateCalls.length, 1);
+    assert.deepEqual(workspaceCreateCalls[0], {
+      source: { kind: "directory", path: workDir },
+      title: "跟进 · 苏建誉",
+      background: false,
+    });
+    assert.equal(workspaceAgentCreateCalls.length, 1);
+    assert.equal(workspaceAgentCreateCalls[0].title, "跟进 · 苏建誉");
+    assert.equal(workspaceAgentCreateCalls[0].background, false);
+  });
+
+  it("syncs workspace title via setTitle when falling back to agents.create", async () => {
+    const larkxHome = makeTempDir("lark-promote-settitle-home-");
+    const workDir = makeTempDir("lark-promote-settitle-work-");
+    const settings = makeSettings(larkxHome, workDir);
+    const paths = resolvePaths(settings);
+
+    const setTitleCalls: Array<{ workspaceId: string; title: string | null }> = [];
+    const { fakePaseo } = makeFakePaseo({});
+    fakePaseo.agents.create = (async () => ({
+      id: "agent-fb-1",
+      workspaceId: "wks-implicit-1",
+    })) as unknown as typeof fakePaseo.agents.create;
+    (fakePaseo as unknown as Record<string, unknown>).workspaces = {
+      ref: (workspaceId: string) => ({
+        setTitle: async (title: string | null) => {
+          setTitleCalls.push({ workspaceId, title });
+          return { title };
+        },
+      }),
+    };
+
+    const router = new ChatAgentRouter(paths.chatAgentsPath);
+    router.attachPaseo(fakePaseo);
+
+    const promoted = await router.promoteChatToForeground({
+      chatId: "chat-fb-title",
+      chatName: "排查群",
+      title: "跟进 · 排查群",
+      bindChat: false,
+      settings,
+      paths,
+    });
+
+    assert.equal(promoted.ok, true);
+    assert.deepEqual(setTitleCalls, [
+      { workspaceId: "wks-implicit-1", title: "跟进 · 排查群" },
+    ]);
+  });
+
   it("invokes onStaleBoundAgent and skips stale bound foreground agent on subsequent sends", async () => {
     const larkxHome = makeTempDir("lark-stale-home-");
     const workDir = makeTempDir("lark-stale-work-");

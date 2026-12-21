@@ -863,6 +863,54 @@ export class ChatAgentRouter {
           "lark-inbox/promoted-from-chat": chatId,
         };
 
+    const createInNewTitledWorkspace = async () => {
+      if (typeof this.livePaseo?.workspaces?.create === "function") {
+        let wsHandle: Awaited<ReturnType<PaseoApi["workspaces"]["create"]>> | null = null;
+        try {
+          wsHandle = await this.livePaseo.workspaces.create({
+            source: { kind: "directory", path: desiredCwd },
+            title: finalTitle,
+            background: false,
+          });
+          return await wsHandle.agents.create({
+            title: finalTitle,
+            config: agentConfig,
+            background: false,
+            labels: agentLabels,
+            prompt: handoffPrompt,
+          });
+        } catch (wsCreateErr) {
+          if (wsHandle && typeof wsHandle.archive === "function") {
+            await wsHandle.archive().catch(() => {});
+          }
+          const wsCreateMsg =
+            wsCreateErr instanceof Error ? wsCreateErr.message : String(wsCreateErr);
+          console.warn(
+            `[lark-inbox] promote titled workspace create failed (${wsCreateMsg}), falling back to agents.create in ${desiredCwd}`,
+          );
+        }
+      }
+
+      const fallbackAgent = await this.livePaseo!.agents.create({
+        cwd: desiredCwd,
+        title: finalTitle,
+        config: agentConfig,
+        background: false,
+        labels: agentLabels,
+        prompt: handoffPrompt,
+      });
+      if (
+        fallbackAgent.workspaceId &&
+        typeof this.livePaseo?.workspaces?.ref === "function"
+      ) {
+        const wsRef = this.livePaseo.workspaces.ref(fallbackAgent.workspaceId);
+        if (typeof wsRef?.setTitle === "function") {
+          await wsRef.setTitle(finalTitle).catch(() => {});
+        }
+      }
+      return fallbackAgent;
+    };
+
     try {
       let created;
       let boundWorkspaceId = desiredWorkspaceId;
@@ -881,24 +929,10 @@ export class ChatAgentRouter {
             `[lark-inbox] promote workspace ${desiredWorkspaceId} create failed (${wsMsg}), falling back to cwd ${desiredCwd}`,
           );
           boundWorkspaceId = "";
-          created = await this.livePaseo.agents.create({
-            cwd: desiredCwd,
-            title: finalTitle,
-            config: agentConfig,
-            background: false,
-            labels: agentLabels,
-            prompt: handoffPrompt,
-          });
+          created = await createInNewTitledWorkspace();
         }
       } else {
-        created = await this.livePaseo.agents.create({
-          cwd: desiredCwd,
-          title: finalTitle,
-          config: agentConfig,
-          background: false,
-          labels: agentLabels,
-          prompt: handoffPrompt,
-        });
+        created = await createInNewTitledWorkspace();
       }
 
       let archivedSource = false;
