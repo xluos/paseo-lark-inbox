@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { larkInboxSettings, type LarkInboxSettings } from "../../shared/contracts";
+import {
+  larkInboxSettings,
+  pruneStaleBoundAgentsFromChatWorkspaces,
+  stripStaleBoundAgent,
+  type LarkInboxSettings,
+} from "../../shared/contracts";
 import { ChatAgentRouter } from "../chat-agents";
 import { resolvePaths } from "../paths";
 
@@ -222,5 +227,180 @@ describe("ChatAgentRouter.promoteChatToForeground", () => {
     assert.equal(promoted.title, "跟进 · 张三");
     assert.equal(createdCalls[0].background, false);
     assert.match(createdCalls[0].prompt ?? "", /帮我看看这个 PR 的测试为什么挂了/);
+  });
+
+  it("overrides target cwd and drops inherited workspaceId when explicit cwd is provided", async () => {
+    const larkxHome = makeTempDir("lark-promote-cwd-home-");
+    const defaultDir = makeTempDir("lark-promote-default-");
+    const oldBoundDir = makeTempDir("lark-promote-old-");
+    const customDir = makeTempDir("lark-promote-custom-");
+
+    const settings = larkInboxSettings.schema.parse({
+      larkxHome,
+      defaultProvider: "codex/gpt-6.2-sol",
+      defaultWorkspaceCwd: defaultDir,
+      sessionMode: "per_chat_background",
+      chatWorkspaces: {
+        "chat-override": {
+          projectId: "proj-old",
+          workspaceId: "ws-old",
+          agentId: "",
+          cwd: oldBoundDir,
+          label: "旧项目",
+        },
+      },
+    });
+    const paths = resolvePaths(settings);
+
+    let workspaceCreateCalled = false;
+    const { fakePaseo, createdCalls } = makeFakePaseo({});
+    (fakePaseo as unknown as Record<string, unknown>).workspaces = {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            workspaceCreateCalled = true;
+            return { id: "ws-agent" };
+          },
+        },
+      }),
+    };
+
+    const router = new ChatAgentRouter(paths.chatAgentsPath);
+    router.attachPaseo(fakePaseo);
+
+    const promoted = await router.promoteChatToForeground({
+      chatId: "chat-override",
+      chatName: "研发群",
+      bindChat: false,
+      cwd: customDir,
+      settings,
+      paths,
+    });
+
+    assert.equal(promoted.ok, true);
+    assert.equal(workspaceCreateCalled, false);
+    assert.equal(promoted.cwd, customDir);
+    assert.equal(promoted.workspaceId, null);
+    assert.equal(createdCalls[0].cwd, customDir);
+  });
+
+  it("invokes onStaleBoundAgent and skips stale bound foreground agent on subsequent sends", async () => {
+    const larkxHome = makeTempDir("lark-stale-home-");
+    const workDir = makeTempDir("lark-stale-work-");
+    const settings = larkInboxSettings.schema.parse({
+      larkxHome,
+      defaultProvider: "codex/gpt-6.2-sol",
+      defaultWorkspaceCwd: workDir,
+      sessionMode: "per_chat_background",
+      chatWorkspaces: {
+        "chat-bound": {
+          projectId: "proj-1",
+          workspaceId: "",
+          agentId: "agent-archived-fg",
+          cwd: workDir,
+          label: "跟进 · 项目群",
+        },
+      },
+    });
+    const paths = resolvePaths(settings);
+
+    const sendAttempts: string[] = [];
+    const { fakePaseo, createdCalls } = makeFakePaseo({});
+    const origRef = fakePaseo.agents.ref.bind(fakePaseo.agents);
+    fakePaseo.agents.ref = ((agentId: string) => {
+      const base = origRef(agentId);
+      return {
+        ...base,
+        send: async () => {
+          sendAttempts.push(agentId);
+          if (agentId === "agent-archived-fg") {
+            throw new Error("Agent is archived");
+          }
+        },
+      };
+    }) as typeof fakePaseo.agents.ref;
+
+    const router = new ChatAgentRouter(paths.chatAgentsPath);
+    router.attachPaseo(fakePaseo);
+
+    const staleSet = new Set<string>();
+    const staleEvents: Array<{ chatId: string; agentId: string; reason: string }> = [];
+
+    // First send hits the archived bound agent, triggers onStaleBoundAgent, and falls back
+    const first = await router.sendToChat({
+      chatId: "chat-bound",
+      chatName: "项目群",
+      prompt: "第一条消息",
+      settings,
+      paths,
+      isBoundAgentStale: (id) => staleSet.has(id),
+      onStaleBoundAgent: (chatId, agentId, reason) => {
+        staleSet.add(agentId);
+        staleEvents.push({ chatId, agentId, reason });
+      },
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.agentId, "agent-1");
+    assert.equal(createdCalls[0].cwd, workDir);
+    assert.equal(staleEvents.length, 1);
+    assert.equal(staleEvents[0].agentId, "agent-archived-fg");
+    assert.deepEqual(sendAttempts, ["agent-archived-fg"]);
+
+    // Second send skips the stale bound agent directly and routes to the fallback session
+    const second = await router.sendToChat({
+      chatId: "chat-bound",
+      chatName: "项目群",
+      prompt: "第二条消息",
+      settings,
+      paths,
+      isBoundAgentStale: (id) => staleSet.has(id),
+      onStaleBoundAgent: () => {
+        assert.fail("should not retry already-stale bound agent");
+      },
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.agentId, "agent-1");
+    assert.deepEqual(sendAttempts, ["agent-archived-fg", "agent-1"]);
+  });
+
+  it("prunes stale bound agentIds while preserving project/cwd bindings and removing agent-only bindings", () => {
+    const map = {
+      "chat-with-project": {
+        projectId: "proj-a",
+        workspaceId: "",
+        agentId: "agent-dead",
+        cwd: "/repo/app-a",
+        label: "跟进 · 项目A群",
+      },
+      "chat-agent-only": {
+        projectId: "",
+        workspaceId: "",
+        agentId: "agent-dead",
+        cwd: "",
+        label: "跟进 · 张三",
+      },
+      "chat-alive": {
+        projectId: "",
+        workspaceId: "",
+        agentId: "agent-live",
+        cwd: "/repo/app-b",
+        label: "跟进 · 李四",
+      },
+    };
+
+    const pruned = pruneStaleBoundAgentsFromChatWorkspaces(map, ["agent-dead"]);
+    assert.equal(pruned.changed, true);
+    assert.deepEqual(pruned.clearedChatIds.sort(), ["chat-agent-only", "chat-with-project"]);
+    assert.deepEqual(pruned.nextMap["chat-with-project"], {
+      projectId: "proj-a",
+      workspaceId: "",
+      agentId: "",
+      cwd: "/repo/app-a",
+      label: "app-a",
+    });
+    assert.equal(pruned.nextMap["chat-agent-only"], undefined);
+    assert.deepEqual(pruned.nextMap["chat-alive"], map["chat-alive"]);
+
+    assert.equal(stripStaleBoundAgent(map["chat-agent-only"], ["agent-dead"]), null);
   });
 });

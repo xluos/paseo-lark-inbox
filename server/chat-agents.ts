@@ -448,14 +448,24 @@ export class ChatAgentRouter {
     prompt: string;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
+    isBoundAgentStale?: (agentId: string) => boolean;
+    onStaleBoundAgent?: (chatId: string, agentId: string, reason: string) => void;
   }): Promise<{ ok: boolean; agentId: string | null; output: string }> {
-    const { chatId, chatName, prompt, settings, paths } = options;
+    const {
+      chatId,
+      chatName,
+      prompt,
+      settings,
+      paths,
+      isBoundAgentStale,
+      onStaleBoundAgent,
+    } = options;
 
     const chatBinding = settings.chatWorkspaces?.[chatId];
     const boundAgentId = chatBinding?.agentId?.trim() || "";
 
     // Explicit per-chat bound Paseo session/agent takes highest priority
-    if (boundAgentId) {
+    if (boundAgentId && !isBoundAgentStale?.(boundAgentId)) {
       const sent = await this.deliverPrompt(paths, boundAgentId, prompt);
       if (sent.ok) {
         return { ok: true, agentId: boundAgentId, output: sent.output };
@@ -463,6 +473,7 @@ export class ChatAgentRouter {
       if (!/not found|archived|unknown agent/i.test(sent.output)) {
         return { ok: false, agentId: boundAgentId, output: sent.output };
       }
+      onStaleBoundAgent?.(chatId, boundAgentId, sent.output);
       console.warn(
         `[lark-inbox] bound session ${boundAgentId} for "${chatName || chatId}" is unavailable (${sent.output}), falling back to workspace/default routing`,
       );
@@ -698,6 +709,8 @@ export class ChatAgentRouter {
     sourceAgentId?: string;
     title?: string;
     bindChat: boolean;
+    cwd?: string;
+    workspaceId?: string;
     fallbackContext?: string;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
@@ -716,6 +729,8 @@ export class ChatAgentRouter {
       chatName,
       sourceAgentId,
       bindChat,
+      cwd: overrideCwd,
+      workspaceId: overrideWorkspaceId,
       fallbackContext,
       settings,
       paths,
@@ -735,8 +750,15 @@ export class ChatAgentRouter {
     }
 
     const chatBinding = settings.chatWorkspaces?.[chatId];
-    const desiredWorkspaceId = chatBinding?.workspaceId?.trim() || "";
-    const rawDesiredCwd = chatBinding?.cwd?.trim() || settings.defaultWorkspaceCwd;
+    const explicitWorkspaceId = overrideWorkspaceId?.trim() || "";
+    const explicitCwd = overrideCwd?.trim() || "";
+    const hasExplicitTarget = Boolean(explicitWorkspaceId || explicitCwd);
+    const desiredWorkspaceId = hasExplicitTarget
+      ? explicitWorkspaceId
+      : chatBinding?.workspaceId?.trim() || "";
+    const rawDesiredCwd = hasExplicitTarget
+      ? explicitCwd || settings.defaultWorkspaceCwd
+      : chatBinding?.cwd?.trim() || settings.defaultWorkspaceCwd;
     const cwdCheck = resolveValidCwd(rawDesiredCwd);
     if (!cwdCheck.ok) {
       return {

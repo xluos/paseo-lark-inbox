@@ -11,7 +11,7 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   approveDraftRpc,
@@ -29,9 +29,11 @@ import {
   inboxWatch,
   larkInboxSettings,
   promoteSessionRpc,
+  pruneStaleBoundAgentsFromChatWorkspaces,
   reactDraftRpc,
   resolveChannelModes,
   reviseDraftRpc,
+  stripStaleBoundAgent,
   untrackInquiryRpc,
   type BridgeStatus,
   type ChatWorkspaceBinding,
@@ -41,7 +43,7 @@ import {
   type ReplyMode,
 } from "../shared/contracts";
 import { ChatPane, type ConversationGroup } from "./chat-pane";
-import { PromoteSessionModal } from "./promote-session-modal";
+import { PromoteSessionModal, type PromoteTargetDir } from "./promote-session-modal";
 import { LarkSettingsScreen } from "./settings-screen";
 import { TokenStatsPanel } from "./token-stats-panel";
 import { WorkspaceBindingModal } from "./workspace-binding-picker";
@@ -138,6 +140,40 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
   const status = snapshot?.status ?? null;
   const drafts = snapshot?.drafts ?? [];
   const activeInquiries = snapshot?.activeInquiries ?? [];
+  const staleBoundAgentIds = snapshot?.staleBoundAgentIds ?? [];
+  const lastPrunedStaleKeyRef = useRef("");
+
+  // Automatically persist cleanup of archived/deleted bound foreground agentIds
+  useEffect(() => {
+    if (settingsState.status !== "ready" || settingsState.saving) return;
+    if (staleBoundAgentIds.length === 0) return;
+    const pruned = pruneStaleBoundAgentsFromChatWorkspaces(
+      settingsState.values.chatWorkspaces,
+      staleBoundAgentIds,
+    );
+    if (!pruned.changed) return;
+    const attemptKey = `${settingsState.revision}:${staleBoundAgentIds.join(",")}`;
+    if (lastPrunedStaleKeyRef.current === attemptKey) return;
+    lastPrunedStaleKeyRef.current = attemptKey;
+    void settingsState.save(
+      {
+        ...settingsState.values,
+        chatWorkspaces: pruned.nextMap,
+      },
+      settingsState.revision,
+    );
+  }, [settingsState, staleBoundAgentIds]);
+
+  const getEffectiveChatBinding = useCallback(
+    (chatId: string): ChatWorkspaceBinding | null => {
+      if (settingsState.status !== "ready") return null;
+      return stripStaleBoundAgent(
+        settingsState.values.chatWorkspaces?.[chatId] ?? null,
+        staleBoundAgentIds,
+      );
+    },
+    [settingsState, staleBoundAgentIds],
+  );
 
   // Group inbox drafts by chatId so each person/group appears once on the left
   const conversations: ConversationGroup[] = useMemo(() => {
@@ -495,16 +531,34 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
   );
 
   const handleConfirmPromote = useCallback(
-    async (conv: ConversationGroup, options: { title: string; bindChat: boolean }) => {
+    async (
+      conv: ConversationGroup,
+      options: {
+        title: string;
+        bindChat: boolean;
+        targetOverridden: boolean;
+        target: PromoteTargetDir | null;
+      },
+    ) => {
       if (promoting) return;
       setPromoting(true);
       try {
+        const defaultCwd =
+          settingsState.status === "ready"
+            ? settingsState.values.defaultWorkspaceCwd.trim() || "~"
+            : "~";
         const res = await promoteSession({
           chatId: conv.chatId,
           chatName: conv.chatName,
           sourceAgentId: conv.latestDraft.agentId || undefined,
           title: options.title || undefined,
           bindChat: options.bindChat,
+          ...(options.targetOverridden
+            ? {
+                cwd: options.target?.cwd || defaultCwd,
+                workspaceId: options.target?.workspaceId || "",
+              }
+            : {}),
         });
         if (!res.ok || !res.agentId) {
           toast.error(res.error || "转前台会话失败");
@@ -512,15 +566,25 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
         }
 
         if (options.bindChat && settingsState.status === "ready") {
-          const prevBinding = settingsState.values.chatWorkspaces?.[conv.chatId];
+          const prevBinding = getEffectiveChatBinding(conv.chatId);
           const nextMap = { ...(settingsState.values.chatWorkspaces ?? {}) };
-          nextMap[conv.chatId] = {
-            projectId: prevBinding?.projectId ?? "",
-            workspaceId: res.workspaceId ?? prevBinding?.workspaceId ?? "",
-            agentId: res.agentId,
-            cwd: res.cwd ?? prevBinding?.cwd ?? "",
-            label: res.title || prevBinding?.label || conv.chatName,
-          };
+          if (options.targetOverridden) {
+            nextMap[conv.chatId] = {
+              projectId: options.target?.projectId ?? "",
+              workspaceId: res.workspaceId ?? options.target?.workspaceId ?? "",
+              agentId: res.agentId,
+              cwd: res.cwd ?? options.target?.cwd ?? "",
+              label: res.title || options.target?.label || conv.chatName,
+            };
+          } else {
+            nextMap[conv.chatId] = {
+              projectId: prevBinding?.projectId ?? "",
+              workspaceId: res.workspaceId ?? prevBinding?.workspaceId ?? "",
+              agentId: res.agentId,
+              cwd: res.cwd ?? prevBinding?.cwd ?? "",
+              label: res.title || prevBinding?.label || conv.chatName,
+            };
+          }
           const saved = await settingsState.save(
             {
               ...settingsState.values,
@@ -547,7 +611,7 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
         setPromoting(false);
       }
     },
-    [navigation, promoteSession, promoting, settingsState, toast],
+    [getEffectiveChatBinding, navigation, promoteSession, promoting, settingsState, toast],
   );
 
   const handleSaveWorkspaceBinding = useCallback(
@@ -1228,11 +1292,7 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
                 settingsState.status === "ready" ? settingsState.values.mentionSenderInGroup : true
               }
               autoReplyActive={isChatAutoReplyActive(selectedConversation)}
-              workspaceBinding={
-                settingsState.status === "ready"
-                  ? (settingsState.values.chatWorkspaces?.[selectedConversation.chatId] ?? null)
-                  : null
-              }
+              workspaceBinding={getEffectiveChatBinding(selectedConversation.chatId)}
               activeInquiries={activeInquiries.filter(
                 (inq) => inq.chatId === selectedConversation.chatId,
               )}
@@ -1273,11 +1333,7 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
         defaultWorkspaceCwd={
           settingsState.status === "ready" ? settingsState.values.defaultWorkspaceCwd : ""
         }
-        binding={
-          wsPickerChat && settingsState.status === "ready"
-            ? (settingsState.values.chatWorkspaces?.[wsPickerChat.chatId] ?? null)
-            : null
-        }
+        binding={wsPickerChat ? getEffectiveChatBinding(wsPickerChat.chatId) : null}
         saving={settingsState.status === "ready" ? settingsState.saving : false}
         onClose={() => setWsPickerChat(null)}
         onSelect={(binding) => {
@@ -1290,14 +1346,10 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
         theme={theme}
         open={Boolean(promoteChat)}
         chatName={promoteChat?.chatName ?? ""}
-        targetDirLabel={
-          promoteChat && settingsState.status === "ready"
-            ? settingsState.values.chatWorkspaces?.[promoteChat.chatId]?.label ||
-              settingsState.values.chatWorkspaces?.[promoteChat.chatId]?.cwd ||
-              settingsState.values.defaultWorkspaceCwd ||
-              "~"
-            : "~"
+        defaultWorkspaceCwd={
+          settingsState.status === "ready" ? settingsState.values.defaultWorkspaceCwd : ""
         }
+        currentBinding={promoteChat ? getEffectiveChatBinding(promoteChat.chatId) : null}
         submitting={promoting}
         onClose={() => setPromoteChat(null)}
         onConfirm={(opts) => {

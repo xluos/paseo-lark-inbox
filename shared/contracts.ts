@@ -96,6 +96,68 @@ export const ChatWorkspaceBindingSchema = z.object({
 });
 export type ChatWorkspaceBinding = z.infer<typeof ChatWorkspaceBindingSchema>;
 
+export function stripStaleBoundAgent(
+  binding: ChatWorkspaceBinding | null | undefined,
+  staleAgentIds: ReadonlySet<string> | readonly string[],
+): ChatWorkspaceBinding | null {
+  if (!binding) return null;
+  const staleSet = staleAgentIds instanceof Set ? staleAgentIds : new Set(staleAgentIds);
+  const agentId = binding.agentId?.trim() || "";
+  if (!agentId || !staleSet.has(agentId)) {
+    return binding;
+  }
+  const projectId = binding.projectId?.trim() || "";
+  const workspaceId = binding.workspaceId?.trim() || "";
+  const cwd = binding.cwd?.trim() || "";
+  if (!projectId && !workspaceId && !cwd) {
+    return null;
+  }
+  const cwdLabel = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "";
+  return {
+    projectId,
+    workspaceId,
+    agentId: "",
+    cwd,
+    label: cwdLabel,
+  };
+}
+
+export function pruneStaleBoundAgentsFromChatWorkspaces(
+  chatWorkspaces: Record<string, ChatWorkspaceBinding> | undefined,
+  staleAgentIds: ReadonlySet<string> | readonly string[],
+): {
+  changed: boolean;
+  nextMap: Record<string, ChatWorkspaceBinding>;
+  clearedChatIds: string[];
+} {
+  const source = chatWorkspaces ?? {};
+  const staleSet = staleAgentIds instanceof Set ? staleAgentIds : new Set(staleAgentIds);
+  if (staleSet.size === 0) {
+    return { changed: false, nextMap: source, clearedChatIds: [] };
+  }
+  const nextMap: Record<string, ChatWorkspaceBinding> = {};
+  const clearedChatIds: string[] = [];
+  let changed = false;
+  for (const [chatId, binding] of Object.entries(source)) {
+    const agentId = binding?.agentId?.trim() || "";
+    if (agentId && staleSet.has(agentId)) {
+      changed = true;
+      clearedChatIds.push(chatId);
+      const stripped = stripStaleBoundAgent(binding, staleSet);
+      if (stripped) {
+        nextMap[chatId] = stripped;
+      }
+      continue;
+    }
+    nextMap[chatId] = binding;
+  }
+  return {
+    changed,
+    nextMap: changed ? nextMap : source,
+    clearedChatIds,
+  };
+}
+
 export const AI_REPLY_WATERMARK = "\u200B\u2060\u200B";
 export const DEFAULT_PEER_AI_SIGNATURE_KEYWORDS =
   "助手自动回复, AI 自动回复, AI 分身, AI代答, AI代发, 来自 AI, 由 AI";
@@ -429,6 +491,7 @@ export type ActiveInquirySummary = z.infer<typeof ActiveInquirySummarySchema>;
 export const InboxSnapshotSchema = z.object({
   drafts: z.array(DraftItemSchema),
   activeInquiries: z.array(ActiveInquirySummarySchema).default([]),
+  staleBoundAgentIds: z.array(z.string()).default([]),
   status: BridgeStatusSchema,
 });
 export type InboxSnapshot = z.infer<typeof InboxSnapshotSchema>;
@@ -692,6 +755,8 @@ export const promoteSessionRpc = defineRpc({
     sourceAgentId: z.string().optional(),
     title: z.string().optional(),
     bindChat: z.boolean().default(false),
+    cwd: z.string().optional(),
+    workspaceId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

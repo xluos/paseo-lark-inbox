@@ -107,6 +107,7 @@ export default function contribute(server: PluginServerContext) {
   const inquiryStore = new OutboundInquiryStore(initialPaths.inquiriesPath);
   const externalTurnGuard = new ExternalTurnGuard();
   const knownAssistantIds = new Set<string>();
+  const staleBoundAgentIds = new Set<string>();
   const workspaceProjectCache = new Map<string, string>();
   const snapshotSubscribers = new Set<(snapshot: InboxSnapshot) => void>();
 
@@ -144,6 +145,7 @@ export default function contribute(server: PluginServerContext) {
       const key = JSON.stringify({
         drafts: snap.drafts,
         activeInquiries: snap.activeInquiries,
+        staleBoundAgentIds: snap.staleBoundAgentIds,
         status: { ...snap.status, lastPollAt: null },
       });
       if (key === lastBroadcastKey) return;
@@ -158,9 +160,50 @@ export default function contribute(server: PluginServerContext) {
     }, 50);
   };
 
-  const isBoundForegroundAgent = (agentId: string): boolean => {
+  const getActiveBoundAgentId = (
+    chatId: string,
+    targetSettings: LarkInboxSettings = settings,
+  ): string => {
+    const id = targetSettings.chatWorkspaces?.[chatId]?.agentId?.trim() || "";
+    if (!id || staleBoundAgentIds.has(id)) return "";
+    return id;
+  };
+
+  const getActiveStaleBoundAgentIds = (): string[] => {
+    if (staleBoundAgentIds.size === 0) return [];
+    const active = new Set<string>();
+    for (const binding of Object.values(settings.chatWorkspaces ?? {})) {
+      const id = binding?.agentId?.trim() || "";
+      if (id && staleBoundAgentIds.has(id)) {
+        active.add(id);
+      }
+    }
+    return [...active].sort();
+  };
+
+  const markBoundAgentStale = (agentId: string, reason: string): boolean => {
     const trimmed = agentId.trim();
     if (!trimmed) return false;
+    const isNew = !staleBoundAgentIds.has(trimmed);
+    staleBoundAgentIds.add(trimmed);
+    knownAssistantIds.delete(trimmed);
+    const affectsChatBinding = Object.values(settings.chatWorkspaces ?? {}).some(
+      (b) => b?.agentId?.trim() === trimmed,
+    );
+    if (affectsChatBinding) {
+      if (isNew) {
+        console.log(
+          `[lark-inbox] bound foreground agent ${trimmed} marked stale (${reason}); falling back to workspace/default routing`,
+        );
+      }
+      scheduleBroadcast();
+    }
+    return affectsChatBinding;
+  };
+
+  const isBoundForegroundAgent = (agentId: string): boolean => {
+    const trimmed = agentId.trim();
+    if (!trimmed || staleBoundAgentIds.has(trimmed)) return false;
     for (const binding of Object.values(settings.chatWorkspaces ?? {})) {
       if (binding?.agentId?.trim() === trimmed) return true;
     }
@@ -208,9 +251,26 @@ export default function contribute(server: PluginServerContext) {
       if (!curSettings.preRouterEnabled) {
         return { action: "route_default" };
       }
-      // Deterministic bypass: explicit bound foreground session for this chat
-      if (curSettings.chatWorkspaces?.[batch.chatId]?.agentId?.trim()) {
-        return { action: "route_default" };
+      // Deterministic bypass: explicit bound foreground session for this chat (verify still alive when livePaseo is attached)
+      const boundAgentId = getActiveBoundAgentId(batch.chatId, curSettings);
+      if (boundAgentId) {
+        const livePaseoCheck = chatRouter.getPaseo();
+        if (!livePaseoCheck) {
+          return { action: "route_default" };
+        }
+        try {
+          const checkList = await livePaseoCheck.agents.list();
+          const matched = checkList.entries.find((e) => e.agent.id === boundAgentId)?.agent;
+          if (matched && !matched.archivedAt) {
+            return { action: "route_default" };
+          }
+          markBoundAgentStale(
+            boundAgentId,
+            matched?.archivedAt ? "archived (detected in preRoute)" : "not found (detected in preRoute)",
+          );
+        } catch {
+          return { action: "route_default" };
+        }
       }
       // Build lightweight recent timeline (10 msgs) + quoted parent messages + chat history brief + full candidate index
       const acct = readLocalAccountInfo(paths, curSettings.region);
@@ -476,7 +536,7 @@ export default function contribute(server: PluginServerContext) {
       }
     },
     onDispatchStart: (batch) => {
-      const boundAgentId = settings.chatWorkspaces?.[batch.chatId]?.agentId?.trim() || "";
+      const boundAgentId = getActiveBoundAgentId(batch.chatId);
       const existingAgentId =
         boundAgentId ||
         (settings.sessionMode === "shared"
@@ -572,7 +632,7 @@ export default function contribute(server: PluginServerContext) {
     },
     dispatchToChat: async (input) => {
       const preKnownAgentId = input.isExternalIncoming
-        ? settings.chatWorkspaces?.[input.chatId]?.agentId?.trim() ||
+        ? getActiveBoundAgentId(input.chatId) ||
           (settings.sessionMode === "shared"
             ? settings.targetAgentId
             : (chatRouter.getAgentIdForChat(input.chatId) ?? ""))
@@ -580,7 +640,13 @@ export default function contribute(server: PluginServerContext) {
       if (input.isExternalIncoming && preKnownAgentId) {
         externalTurnGuard.mark(preKnownAgentId);
       }
-      const res = await chatRouter.sendToChat(input);
+      const res = await chatRouter.sendToChat({
+        ...input,
+        isBoundAgentStale: (agentId) => staleBoundAgentIds.has(agentId),
+        onStaleBoundAgent: (_chatId, agentId, reason) => {
+          markBoundAgentStale(agentId, reason);
+        },
+      });
       if (input.isExternalIncoming) {
         if (res.ok && res.agentId) {
           externalTurnGuard.mark(res.agentId);
@@ -664,6 +730,7 @@ export default function contribute(server: PluginServerContext) {
     return {
       drafts: enrichedDrafts,
       activeInquiries,
+      staleBoundAgentIds: getActiveStaleBoundAgentIds(),
       status: buildStatus(),
     };
   };
@@ -896,6 +963,10 @@ export default function contribute(server: PluginServerContext) {
     return false;
   };
 
+  const removeArchiveAfterHook = server.addHook("agent.archive.after", async (event) => {
+    markBoundAgentStale(event.agent.id, "agent.archive.after");
+  });
+
   const removePermissionHook = server.addHook("agent.permission.before", async (event, context) => {
     chatRouter.attachPaseo(context.paseo);
     if (
@@ -906,9 +977,7 @@ export default function contribute(server: PluginServerContext) {
         event.request.metadata,
       )
     ) {
-      const isBoundChatAgent = Object.values(settings.chatWorkspaces ?? {}).some(
-        (b) => b.agentId?.trim() === event.agent.id,
-      );
+      const isBoundChatAgent = isBoundForegroundAgent(event.agent.id);
       const isAssistant =
         (settings.targetAgentId && event.agent.id === settings.targetAgentId) ||
         chatRouter.isKnownAgent(event.agent.id) ||
@@ -948,9 +1017,7 @@ export default function contribute(server: PluginServerContext) {
     const existingPrompt = Array.isArray(request.appendSystemPrompt)
       ? request.appendSystemPrompt
       : [];
-    const isBoundChatAgent = Object.values(settings.chatWorkspaces ?? {}).some(
-      (b) => b.agentId?.trim() === request.agentId,
-    );
+    const isBoundChatAgent = isBoundForegroundAgent(request.agentId);
     const isAssistant =
       (settings.targetAgentId && request.agentId === settings.targetAgentId) ||
       chatRouter.isKnownAgent(request.agentId) ||
@@ -1722,6 +1789,8 @@ export default function contribute(server: PluginServerContext) {
       sourceAgentId: input.sourceAgentId,
       title: input.title,
       bindChat: input.bindChat,
+      cwd: input.cwd,
+      workspaceId: input.workspaceId,
       fallbackContext: fallbackLines.join("\n"),
       settings,
       paths,
@@ -1867,6 +1936,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(pollTimer);
+    removeArchiveAfterHook();
     removePermissionHook();
     removeOpenHook();
     removeTurnAfterHook();
