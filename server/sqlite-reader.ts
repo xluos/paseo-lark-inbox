@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { ChatType } from "../shared/contracts";
+import type { ChatType, ReplyMode } from "../shared/contracts";
 
 const CHAT_TYPE_MAP: Record<number, ChatType> = {
   1: "p2p",
@@ -41,6 +41,177 @@ function openReadOnly(dbPath: string): DatabaseSync {
   db.exec("PRAGMA query_only = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
   return db;
+}
+
+/**
+ * In Feishu, modern topic groups (chatMode=THREAD / THREAD_V2) still report chat_type=2 (GROUP)
+ * rather than legacy chat_type=3 (TOPIC_GROUP). LarkAgentX marks root posts in those groups
+ * with scope='topic' and empty root_id (whereas normal group root messages have scope='chat').
+ */
+function queryTopicGroupChatIdsInDb(db: DatabaseSync, chatIds: Iterable<string>): Set<string> {
+  const unique = [...new Set([...chatIds].map((id) => id.trim()).filter(Boolean))];
+  const result = new Set<string>();
+  if (unique.length === 0) return result;
+  try {
+    const placeholders = unique.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT chat_id FROM messages
+         WHERE chat_id IN (${placeholders})
+           AND chat_type = 2
+           AND scope = 'topic'
+           AND COALESCE(root_id, '') = ''`,
+      )
+      .all(...unique) as Array<{ chat_id?: string }>;
+    for (const r of rows) {
+      if (r.chat_id) result.add(String(r.chat_id));
+    }
+  } catch {
+    // Minimal/legacy SQLite schemas may omit scope or root_id columns
+  }
+  return result;
+}
+
+export function isTopicGroupChat(dbPath: string, chatId: string): boolean {
+  const trimmed = chatId.trim();
+  if (!trimmed || !existsSync(dbPath)) return false;
+  const db = openReadOnly(dbPath);
+  try {
+    const chatRow = db
+      .prepare("SELECT chat_type FROM chats WHERE chat_id = ? LIMIT 1")
+      .get(trimmed) as { chat_type?: number } | undefined;
+    if (Number(chatRow?.chat_type ?? 0) === 3) return true;
+    const legacyMsg = db
+      .prepare("SELECT 1 FROM messages WHERE chat_id = ? AND chat_type = 3 LIMIT 1")
+      .get(trimmed);
+    if (legacyMsg) return true;
+    return queryTopicGroupChatIdsInDb(db, [trimmed]).has(trimmed);
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * In Feishu normal groups (chat_type=2), replies sent inside a group thread (isReplyInThread=true,
+ * threadMessageType=2) do not occupy a main-timeline slot and carry a negative position (-3).
+ * Ordinary top-level quoted replies carry a positive position (> 0).
+ */
+export function isMessageInThread(
+  msg: Pick<RawLarkMessage, "chatType" | "anchor" | "position">,
+): boolean {
+  if (!msg.anchor) return false;
+  if (msg.chatType === "topic_group") return true;
+  return msg.chatType === "group" && msg.position < 0;
+}
+
+export function hasExistingGroupThread(
+  dbPath: string,
+  chatId: string,
+  anchor: string,
+): boolean {
+  const cid = chatId.trim();
+  const root = anchor.trim();
+  if (!cid || !root || !existsSync(dbPath)) return false;
+  const db = openReadOnly(dbPath);
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 FROM messages
+         WHERE chat_id = ? AND anchor = ? AND position < 0
+         LIMIT 1`,
+      )
+      .get(cid, root);
+    return Boolean(row);
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Unified guardrail before calling lark send:
+ * - Never allow replyMode="thread" to forcibly create a brand-new Feishu topic on an ordinary
+ *   top-level/quoted message in a normal group (chatType === "group").
+ * - DO allow replyMode="thread" when replying inside a topic_group (legacy or THREAD_V2) OR
+ *   continuing an already-existing thread in a normal group (anchor already has position < 0 replies).
+ */
+export function resolveEffectiveReplyMode(options: {
+  dbPath: string;
+  chatId: string;
+  chatType: ChatType;
+  requestedMode: ReplyMode;
+  anchor?: string;
+}): ReplyMode {
+  if (options.requestedMode !== "thread") {
+    return options.requestedMode;
+  }
+  const anchor = options.anchor?.trim() ?? "";
+  if (!anchor) {
+    return "quote";
+  }
+  if (options.chatType === "topic_group") {
+    return "thread";
+  }
+  if (options.chatType === "group") {
+    if (
+      hasExistingGroupThread(options.dbPath, options.chatId, anchor) ||
+      isTopicGroupChat(options.dbPath, options.chatId)
+    ) {
+      return "thread";
+    }
+    return "quote";
+  }
+  return options.requestedMode;
+}
+
+export function readMessageThreadInfo(
+  dbPath: string,
+  msgId: string,
+): { chatId: string; chatType: ChatType; anchor: string; inThread: boolean } | null {
+  const trimmed = msgId.trim();
+  if (!trimmed || !existsSync(dbPath)) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const r = db
+      .prepare(
+        `SELECT m.chat_id,
+                COALESCE(NULLIF(m.chat_type, 0), c.chat_type, 0) AS chat_type,
+                m.scope, m.anchor, m.root_id, m.position
+         FROM messages m
+         LEFT JOIN chats c ON c.chat_id = m.chat_id
+         WHERE m.msg_id = ?
+         ORDER BY m.id DESC
+         LIMIT 1`,
+      )
+      .get(trimmed) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    const chatId = String(r.chat_id ?? "");
+    const chatTypeNum = Number(r.chat_type ?? 0);
+    const scope = String(r.scope ?? "chat");
+    const rootId = String(r.root_id ?? "");
+    const anchor = String(r.anchor ?? "");
+    const position = Number(r.position ?? 0);
+    let chatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
+    if (
+      chatType === "group" &&
+      ((scope === "topic" && !rootId) || queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId))
+    ) {
+      chatType = "topic_group";
+    }
+    return {
+      chatId,
+      chatType,
+      anchor,
+      inThread: isMessageInThread({ chatType, anchor, position }),
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
 }
 
 const AT_ALL_TEXT_RE = /@所有人|(?:^|[^\w])@all(?=$|[^\w.])/i;
@@ -262,19 +433,43 @@ export function queryNewRows(
       }
     }
 
+    const groupChatIds = new Set<string>();
+    const topicGroupChats = new Set<string>();
+    for (const r of rawRows) {
+      const chatTypeNum = Number(r.chat_type ?? 0);
+      const cid = String(r.chat_id ?? "");
+      if (chatTypeNum === 2 && cid) {
+        if (String(r.scope || "") === "topic" && !String(r.root_id || "")) {
+          topicGroupChats.add(cid);
+        } else {
+          groupChatIds.add(cid);
+        }
+      }
+    }
+    const remainingGroupIds = [...groupChatIds].filter((cid) => !topicGroupChats.has(cid));
+    if (remainingGroupIds.length > 0) {
+      for (const cid of queryTopicGroupChatIdsInDb(db, remainingGroupIds)) {
+        topicGroupChats.add(cid);
+      }
+    }
+
     const rows: RawLarkMessage[] = rawRows.map((r) => {
       const chatTypeNum = Number(r.chat_type ?? 0);
+      const chatId = String(r.chat_id ?? "");
       const content = String(r.content ?? "");
       const contentData = String(r.content_data ?? "");
       const chatName = String(r.resolved_chat_name || r.chat_name || "");
       const mention = detectAtMention(content, contentData, effectiveNames, myUserId);
+      const baseChatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
+      const chatType: ChatType =
+        baseChatType === "group" && topicGroupChats.has(chatId) ? "topic_group" : baseChatType;
       return {
         id: Number(r.id ?? 0),
         msgId: String(r.msg_id ?? ""),
-        chatId: String(r.chat_id ?? ""),
+        chatId,
         chatName,
         chatTypeNum,
-        chatType: CHAT_TYPE_MAP[chatTypeNum] ?? "unknown",
+        chatType,
         scope: String(r.scope || "chat"),
         anchor: String(r.anchor || ""),
         rootId: String(r.root_id || ""),
@@ -368,37 +563,57 @@ export function readRecentMessages(
   content: string;
   createTime: number;
   anchor: string;
+  position: number;
+  inThread: boolean;
 }> {
   if (!existsSync(dbPath)) return [];
   const capped = Math.max(1, Math.min(limit, 100));
   const db = openReadOnly(dbPath);
   try {
-    const sql = anchor
-      ? `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
-         FROM messages
-         WHERE chat_id = ? AND (anchor = ? OR msg_id = ?)
-         ORDER BY create_time DESC, id DESC
-         LIMIT ?`
-      : `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
-         FROM messages
-         WHERE chat_id = ?
-         ORDER BY create_time DESC, id DESC
-         LIMIT ?`;
-    const rows = (
-      anchor
-        ? db.prepare(sql).all(chatId, anchor, anchor, capped)
-        : db.prepare(sql).all(chatId, capped)
-    ) as Array<Record<string, unknown>>;
+    const queryRows = (withPosition: boolean): Array<Record<string, unknown>> => {
+      const cols = withPosition
+        ? "msg_id, sender_id, sender_name, direction, content, create_time, anchor, position"
+        : "msg_id, sender_id, sender_name, direction, content, create_time, anchor";
+      const sql = anchor
+        ? `SELECT ${cols}
+           FROM messages
+           WHERE chat_id = ? AND (anchor = ? OR msg_id = ?)
+           ORDER BY create_time DESC, id DESC
+           LIMIT ?`
+        : `SELECT ${cols}
+           FROM messages
+           WHERE chat_id = ?
+           ORDER BY create_time DESC, id DESC
+           LIMIT ?`;
+      return (
+        anchor
+          ? db.prepare(sql).all(chatId, anchor, anchor, capped)
+          : db.prepare(sql).all(chatId, capped)
+      ) as Array<Record<string, unknown>>;
+    };
+    let rows: Array<Record<string, unknown>>;
+    try {
+      rows = queryRows(true);
+    } catch {
+      rows = queryRows(false);
+    }
+    const isTopicGroup = queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId);
 
-    return rows.reverse().map((r) => ({
-      msgId: String(r.msg_id ?? ""),
-      senderId: String(r.sender_id ?? ""),
-      senderName: String(r.sender_name ?? ""),
-      direction: String(r.direction ?? "in"),
-      content: String(r.content ?? ""),
-      createTime: Number(r.create_time ?? 0),
-      anchor: String(r.anchor ?? ""),
-    }));
+    return rows.reverse().map((r) => {
+      const msgAnchor = String(r.anchor ?? "");
+      const position = Number(r.position ?? 0);
+      return {
+        msgId: String(r.msg_id ?? ""),
+        senderId: String(r.sender_id ?? ""),
+        senderName: String(r.sender_name ?? ""),
+        direction: String(r.direction ?? "in"),
+        content: String(r.content ?? ""),
+        createTime: Number(r.create_time ?? 0),
+        anchor: msgAnchor,
+        position,
+        inThread: Boolean(msgAnchor) && (isTopicGroup || position < 0),
+      };
+    });
   } finally {
     db.close();
   }
@@ -547,7 +762,10 @@ export function resolveChatMetaFromDb(
       .get(chatId) as { chat_name?: string; chat_type?: number } | undefined;
 
     const rawTypeNum = Number(chatRow?.chat_type ?? msgMeta?.chat_type ?? 0);
-    const chatType: ChatType = CHAT_TYPE_MAP[rawTypeNum] ?? "unknown";
+    let chatType: ChatType = CHAT_TYPE_MAP[rawTypeNum] ?? "unknown";
+    if (chatType === "group" && queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId)) {
+      chatType = "topic_group";
+    }
     let chatName = String(chatRow?.name || msgMeta?.chat_name || "").trim();
 
     if (chatType === "p2p" && (!chatName || chatName === "系统消息" || chatName === chatId)) {
@@ -619,11 +837,19 @@ export function searchLocalChats(
             .all(capped)
     ) as Array<Record<string, unknown>>;
 
-    return rows.map((r) => ({
-      chatId: String(r.chat_id ?? ""),
-      name: String(r.name ?? ""),
-      chatType: CHAT_TYPE_MAP[Number(r.chat_type ?? 0)] ?? "unknown",
-    }));
+    const groupIds = rows
+      .filter((r) => Number(r.chat_type ?? 0) === 2)
+      .map((r) => String(r.chat_id ?? ""));
+    const topicGroupChats = queryTopicGroupChatIdsInDb(db, groupIds);
+    return rows.map((r) => {
+      const cid = String(r.chat_id ?? "");
+      const baseType: ChatType = CHAT_TYPE_MAP[Number(r.chat_type ?? 0)] ?? "unknown";
+      return {
+        chatId: cid,
+        name: String(r.name ?? ""),
+        chatType: baseType === "group" && topicGroupChats.has(cid) ? "topic_group" : baseType,
+      };
+    });
   } finally {
     db.close();
   }
@@ -844,6 +1070,15 @@ export function searchLocalChatsDetailed(
         chatType,
       });
       if (results.length >= limit) break;
+    }
+    const groupIds = results.filter((c) => c.chatType === "group").map((c) => c.chatId);
+    if (groupIds.length > 0) {
+      const topicGroupChats = queryTopicGroupChatIdsInDb(db, groupIds);
+      for (const item of results) {
+        if (item.chatType === "group" && topicGroupChats.has(item.chatId)) {
+          item.chatType = "topic_group";
+        }
+      }
     }
     return results;
   } catch {
@@ -1324,8 +1559,17 @@ export function readRawMessageById(
       .get(trimmed) as Record<string, unknown> | undefined;
     if (!r) return null;
 
+    const chatId = String(r.chat_id ?? "");
     const chatTypeNum = Number(r.chat_type ?? 0);
-    const chatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
+    const scope = String(r.scope ?? "chat");
+    const rootId = String(r.root_id ?? "");
+    let chatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
+    if (
+      chatType === "group" &&
+      ((scope === "topic" && !rootId) || queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId))
+    ) {
+      chatType = "topic_group";
+    }
     const content = String(r.content ?? "");
     const contentData = String(r.content_data ?? "");
     const mention = detectAtMention(content, contentData, myNames, myUserId);
@@ -1334,13 +1578,13 @@ export function readRawMessageById(
     return {
       id: Number(r.id ?? 0),
       msgId: String(r.msg_id ?? ""),
-      chatId: String(r.chat_id ?? ""),
+      chatId,
       chatName: String(r.chat_name ?? ""),
       chatTypeNum,
       chatType,
-      scope: String(r.scope ?? "chat"),
+      scope,
       anchor: String(r.anchor ?? ""),
-      rootId: String(r.root_id ?? ""),
+      rootId,
       parentId: String(r.parent_id ?? ""),
       senderId: String(r.sender_id ?? ""),
       senderName: String(r.sender_name ?? ""),

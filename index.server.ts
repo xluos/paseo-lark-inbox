@@ -77,6 +77,7 @@ import {
   readChatTimeline,
   readMessageById,
   resolveChatMetaFromDb,
+  resolveEffectiveReplyMode,
   resolveLocalEntityLabels,
   searchLocalChatsDetailed,
   searchLocalSenders,
@@ -1354,8 +1355,13 @@ export default function contribute(server: PluginServerContext) {
     }
     const paths = resolvePaths(settings);
     const requestedMode = replyMode ?? existing.replyMode;
-    const finalMode =
-      existing.chatType === "group" && requestedMode === "thread" ? "quote" : requestedMode;
+    const finalMode = resolveEffectiveReplyMode({
+      dbPath: paths.dbPath,
+      chatId: existing.chatId,
+      chatType: existing.chatType,
+      requestedMode,
+      anchor: existing.anchor,
+    });
     const shouldMention = mentionSender ?? settings.mentionSenderInGroup;
     const acct = readLocalAccountInfo(paths, settings.region);
     const mentions = shouldMention ? collectGroupMentions(existing, acct.userId) : [];

@@ -44,8 +44,10 @@ import { formatTimestampMs, readCleanTranscriptTurns } from "./session-history";
 import {
   findP2pChatIdBySenderId,
   hasOwnerManualReplyAfter,
+  readMessageThreadInfo,
   readRecentMessages,
   resolveChatMetaFromDb,
+  resolveEffectiveReplyMode,
   searchLocalChatsDetailed,
 } from "./sqlite-reader";
 import { evaluateAutoReply, evaluateOutboundAutoSend, type DraftStore } from "./store";
@@ -373,7 +375,7 @@ export function createLarkAgentTools(deps: {
             : messages
                 .map(
                   (m) =>
-                    `[${m.createTime}] [msg_id=${m.msgId}] ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
+                    `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
                 )
                 .join("\n"),
         structuredContent: { chatId, count: messages.length, messages },
@@ -1115,10 +1117,16 @@ export function createLarkAgentTools(deps: {
         const trimmedDraft = draft.draftText.trimEnd();
         const textToSend =
           sig && !trimmedDraft.endsWith(sig) ? `${trimmedDraft}\n\n${sig}` : draft.draftText;
-        // Hard guardrail: in normal groups (chatType === "group"), never send replyMode="thread"
-        // (--root without --quote sets isReplyInThread=true and forcibly creates a new Feishu topic).
-        const effectiveReplyMode =
-          draft.chatType === "group" && draft.replyMode === "thread" ? "quote" : draft.replyMode;
+        // Guardrail: never let replyMode="thread" create a brand-new Feishu topic on a normal
+        // top-level/quoted message, while still allowing replies inside topic_groups or
+        // already-existing normal-group threads.
+        const effectiveReplyMode = resolveEffectiveReplyMode({
+          dbPath: paths.dbPath,
+          chatId: draft.chatId,
+          chatType: draft.chatType,
+          requestedMode: draft.replyMode,
+          anchor: draft.anchor,
+        });
         const effectiveQuoteMsgId =
           draft.latestMsgId || (effectiveReplyMode === "quote" ? draft.anchor : "") || undefined;
         const sendRes = await sendReplyFn(paths, settings.region, {
@@ -1256,13 +1264,13 @@ export function createLarkAgentTools(deps: {
       anchor: z
         .string()
         .default("")
-        .describe("可选：话题群（topic_group）或已有话题的根消息 ID（仅 replyMode=thread 时生效）"),
+        .describe("可选：话题群（topic_group）或普通群已有话题的根消息 ID（仅 replyMode=thread 时生效）"),
       quoteMsgId: z
         .string()
         .optional()
-        .describe("可选：要引用回复的目标消息 msg_id（普通群/私聊用 replyMode=quote 时传入，避免在普通群里意外建话题）"),
+        .describe("可选：要引用回复的目标消息 msg_id（普通群顶层消息/私聊用 replyMode=quote 时传入）"),
       replyMode: ReplyModeSchema.default("direct").describe(
-        "发送方式：direct（直接发）| quote（主会话引用某条消息，配合 quoteMsgId，普通群推荐）| thread（话题回复，仅用于话题群 topic_group 或明确要在话题内回复）",
+        "发送方式：direct（直接发）| quote（主会话引用某条消息，配合 quoteMsgId）| thread（话题回复：用于话题群 topic_group 或普通群里已有话题的续回；普通群若该 anchor 尚未建话题会自动降级为 quote）",
       ),
       trackReply: z
         .boolean()
@@ -1301,17 +1309,36 @@ export function createLarkAgentTools(deps: {
       const sendReason = "主人会话主动发起，免确认直发";
 
       const quoteMsgId = input.quoteMsgId?.trim() || undefined;
-      // Hard guardrail: in normal groups (chatType === "group"), downgrade thread -> quote
-      // so outbound follow-ups never forcibly turn a normal group message into a Feishu topic.
-      const effectiveReplyMode =
-        chatType === "group" && input.replyMode === "thread" ? "quote" : input.replyMode;
+      let requestedReplyMode = input.replyMode;
+      let effectiveAnchor = input.anchor.trim();
+
+      // If replying via quoteMsgId to a message that already lives inside an existing Feishu thread
+      // (or a topic_group), continue inside that thread when replyInTopic is enabled instead of
+      // breaking the thread back out to the top-level group timeline.
+      if (requestedReplyMode === "quote" && quoteMsgId && settings.replyInTopic) {
+        const targetInfo = readMessageThreadInfo(paths.dbPath, quoteMsgId);
+        if (targetInfo?.inThread && targetInfo.anchor) {
+          requestedReplyMode = "thread";
+          effectiveAnchor = targetInfo.anchor;
+        }
+      }
+
+      // Guardrail: allow replyMode="thread" for topic_groups and already-existing normal-group
+      // threads, while downgrading thread -> quote when no thread exists yet in a normal group.
+      const effectiveReplyMode = resolveEffectiveReplyMode({
+        dbPath: paths.dbPath,
+        chatId: input.chatId,
+        chatType,
+        requestedMode: requestedReplyMode,
+        anchor: effectiveAnchor,
+      });
       const effectiveQuoteMsgId =
-        effectiveReplyMode === "quote" ? (quoteMsgId || input.anchor || undefined) : undefined;
+        effectiveReplyMode === "quote" ? (quoteMsgId || effectiveAnchor || undefined) : undefined;
       const { draft } = deps.store.upsertPending({
         chatId: input.chatId,
         chatName,
         chatType,
-        anchor: input.anchor,
+        anchor: effectiveAnchor,
         latestMsgId: effectiveQuoteMsgId || "",
         replyMode: effectiveReplyMode,
         messages: [],
@@ -1332,7 +1359,7 @@ export function createLarkAgentTools(deps: {
         chatId: input.chatId,
         text: textToSend,
         replyMode: effectiveReplyMode,
-        anchor: effectiveReplyMode === "thread" ? (input.anchor || undefined) : undefined,
+        anchor: effectiveReplyMode === "thread" ? (effectiveAnchor || undefined) : undefined,
         quoteMsgId: effectiveQuoteMsgId,
         mentions: input.mentions,
         aiWatermark: true,
@@ -1370,7 +1397,7 @@ export function createLarkAgentTools(deps: {
             chatId: input.chatId,
             chatName,
             chatType,
-            anchor: input.anchor,
+            anchor: effectiveAnchor,
             sentMsgId: sendRes.msgId,
             questionText: input.text,
             topicText: input.reason.trim() || undefined,

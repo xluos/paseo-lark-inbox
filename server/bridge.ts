@@ -20,6 +20,7 @@ import { queryBotStatusBatch, recallLarkMessage, resolveP2pChatIdOnline } from "
 import { parseCsvList, readLocalAccountInfo, resolvePaths, type ResolvedPaths } from "./paths";
 import {
   checkGroupFollowUpSignal,
+  isMessageInThread,
   queryLatestReactionEventId,
   queryLatestRow,
   queryMyNamesFromDb,
@@ -362,11 +363,12 @@ export function resolveRecommendedReplyMode(
   settings: LarkInboxSettings,
   latest: RawLarkMessage,
 ): ReplyMode {
-  // Only true topic groups (chatType === "topic_group") should default to thread replies.
-  // In normal groups (chatType === "group"), LarkAgentX populates anchor=root_id even for
-  // ordinary quoted replies; forcing replyMode="thread" would send isReplyInThread=true
-  // and turn a normal quote into a new Feishu topic.
-  if (latest.chatType === "topic_group" && latest.anchor && settings.replyInTopic) {
+  // Reply inside the thread when:
+  // 1) it is a topic_group (legacy chat_type=3 or modern THREAD_V2) with an anchor, OR
+  // 2) it is a normal group message already sent inside an existing Feishu thread (position < 0).
+  // Normal group top-level messages / ordinary quoted replies (position > 0) keep settings.replyMode
+  // so we never accidentally turn a normal message into a brand-new Feishu topic.
+  if (settings.replyInTopic && isMessageInThread(latest)) {
     return "thread";
   }
   return settings.replyMode;
@@ -428,7 +430,7 @@ export function buildInquiryReplyPrompt(
   const msgXml = msgs
     .map(
       (m) => `  <feishu_message>
-    <chat id="${escapeXml(m.chatId)}" name="${escapeXml(m.chatName || chatName)}" type="${escapeXml(m.chatType)}" anchor="${escapeXml(m.anchor)}"/>
+    <chat id="${escapeXml(m.chatId)}" name="${escapeXml(m.chatName || chatName)}" type="${escapeXml(m.chatType)}" anchor="${escapeXml(m.anchor)}"${isMessageInThread(m) ? ' in_thread="true"' : ""}/>
     <sender id="${escapeXml(m.senderId)}" name="${escapeXml(m.senderName || m.senderId)}"/>
     <msg_id>${escapeXml(m.msgId)}</msg_id>
     <timestamp unix="${m.createTime}">${escapeXml(formatUnixSec(m.createTime))}</timestamp>
@@ -437,10 +439,9 @@ export function buildInquiryReplyPrompt(
     )
     .join("\n");
 
-  const replyHint =
-    latest.chatType === "topic_group" && latest.anchor
-      ? `chatId="${inquiry.chatId}", replyMode="thread", anchor="${latest.anchor}"`
-      : `chatId="${inquiry.chatId}", replyMode="quote", quoteMsgId="${latest.msgId}"`;
+  const replyHint = isMessageInThread(latest)
+    ? `chatId="${inquiry.chatId}", replyMode="thread", anchor="${latest.anchor}"`
+    : `chatId="${inquiry.chatId}", replyMode="quote", quoteMsgId="${latest.msgId}"`;
 
   return `你之前通过飞书向「${chatName}」（chat_id=${inquiry.chatId}）发送的消息收到了新回复：
 
@@ -502,7 +503,9 @@ export function buildSelfCommandPrompt(
   const effectiveReplyMode: ReplyMode = isReactionTrigger
     ? recommendedReplyMode
     : quotedMsg
-      ? "quote"
+      ? recommendedReplyMode === "thread"
+        ? "thread"
+        : "quote"
       : recommendedReplyMode === "quote"
         ? "direct"
         : recommendedReplyMode;
@@ -550,7 +553,7 @@ export function buildHandoffPrompt(
   const msgXml = msgs
     .map(
       (m) => `  <feishu_message>
-    <chat id="${escapeXml(m.chatId)}" name="${escapeXml(m.chatName || chatName)}" type="${escapeXml(m.chatType)}" anchor="${escapeXml(m.anchor)}"/>
+    <chat id="${escapeXml(m.chatId)}" name="${escapeXml(m.chatName || chatName)}" type="${escapeXml(m.chatType)}" anchor="${escapeXml(m.anchor)}"${isMessageInThread(m) ? ' in_thread="true"' : ""}/>
     <sender id="${escapeXml(m.senderId)}" name="${escapeXml(m.senderName || m.senderId)}"/>
     <msg_id>${escapeXml(m.msgId)}</msg_id>
     <at_me>${m.atMe ? "true" : "false"}</at_me>
@@ -1495,12 +1498,14 @@ export class LarkMessageBridge {
         ? readMessageById(paths.dbPath, group.selfCommand.quotedMsgId)
         : null;
       const recommendedReplyMode: ReplyMode = group.selfCommand?.triggerReactionType
-        ? latest.chatType === "topic_group" && latest.anchor
+        ? isMessageInThread(latest)
           ? "thread"
           : "quote"
         : group.selfCommand
           ? quotedMsg
-            ? "quote"
+            ? baseReplyMode === "thread"
+              ? "thread"
+              : "quote"
             : baseReplyMode === "quote"
               ? "direct"
               : baseReplyMode
