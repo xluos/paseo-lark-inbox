@@ -169,9 +169,9 @@ describe("owner reaction detection, topic dedupe, and widened pre-router limits"
     assert.equal(drafts[0]?.status, "ignored");
   });
 
-  it("widens preRouterTimeoutMs default/max, raises max_tokens to 4096, and reports timeout clearly", async () => {
+  it("uses fast preRouterTimeoutMs default (20s) with wide max, reasoning_effort=low, and reports timeout clearly", async () => {
     const defaults = larkInboxSettings.schema.parse({});
-    assert.equal(defaults.preRouterTimeoutMs, 45000);
+    assert.equal(defaults.preRouterTimeoutMs, 20000);
 
     const wide = larkInboxSettings.schema.parse({ preRouterTimeoutMs: 90000 });
     assert.equal(wide.preRouterTimeoutMs, 90000);
@@ -240,7 +240,8 @@ describe("owner reaction detection, topic dedupe, and widened pre-router limits"
       },
     );
 
-    assert.equal(captured.payload?.max_tokens, 4096);
+    assert.equal(captured.payload?.max_tokens, 1024);
+    assert.equal(captured.payload?.reasoning_effort, "low");
     assert.equal(decision.ok, true);
     assert.equal(decision.action, "ignore");
 

@@ -236,7 +236,7 @@ export const larkInboxSettings = defineSettings({
     preRouterEndpoint: z.string().trim().default("http://127.0.0.1:3425/v1"),
     preRouterModel: z.string().trim().default("deepseek-chat"),
     preRouterApiKey: z.string().trim().default(""),
-    preRouterTimeoutMs: z.number().int().min(1500).max(120000).default(45000),
+    preRouterTimeoutMs: z.number().int().min(1500).max(120000).default(20000),
   }),
 });
 

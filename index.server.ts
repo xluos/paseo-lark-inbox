@@ -66,9 +66,12 @@ import { ListenerManager } from "./server/listener";
 import { expandHome, parseCsvList, readLocalAccountInfo, resolvePaths, type ResolvedPaths } from "./server/paths";
 import {
   appendRouterUsageRecord,
+  evaluateFastPreRouterRule,
+  isOwnerActiveRecently,
   runPreRouter,
   shouldApplyPreRouterDecision,
   type PreRouterCandidateSession,
+  type PreRouterInput,
 } from "./server/pre-router";
 import { SelfCommandReactionTracker } from "./server/self-command-reaction";
 import {
@@ -389,20 +392,48 @@ export default function contribute(server: PluginServerContext) {
         }
       }
 
-      const decision = await runPreRouter(
-        {
+      const routerInput: PreRouterInput = {
+        chatId: batch.chatId,
+        chatName: batch.chatName,
+        chatType: batch.chatType,
+        anchor: batch.anchor,
+        followUpReason,
+        incomingMessages: batch.messages,
+        quotedMessages,
+        recentTimeline: timeline,
+        chatHistoryBrief,
+        inflightDraft,
+        candidates,
+      };
+
+      const fastRuleDecision = evaluateFastPreRouterRule(routerInput);
+      if (fastRuleDecision) {
+        const fastApplied = curSettings.preRouterMode === "active";
+        appendRouterUsageRecord(paths.routerUsagePath, {
+          ts: Date.now(),
           chatId: batch.chatId,
           chatName: batch.chatName,
-          chatType: batch.chatType,
-          anchor: batch.anchor,
-          followUpReason,
-          incomingMessages: batch.messages,
-          quotedMessages,
-          recentTimeline: timeline,
-          chatHistoryBrief,
-          inflightDraft,
-          candidates,
-        },
+          model: "rule/fast-ignore",
+          mode: curSettings.preRouterMode,
+          action: fastRuleDecision.action,
+          confidence: fastRuleDecision.confidence,
+          targetAgentId: null,
+          applied: fastApplied,
+          reason: fastRuleDecision.reason,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          toolCalls: 0,
+          latencyMs: 0,
+        });
+        if (fastApplied) {
+          return { action: "ignore", reason: fastRuleDecision.reason };
+        }
+        return { action: "route_default", reason: fastRuleDecision.reason };
+      }
+
+      const decision = await runPreRouter(
+        routerInput,
         curSettings,
         {
           toolHandlers: {
@@ -489,6 +520,7 @@ export default function contribute(server: PluginServerContext) {
       const applied = shouldApplyPreRouterDecision(decision, {
         mode: curSettings.preRouterMode,
         isGroupFollowUp: Boolean(followUpReason),
+        isOwnerActiveRecently: isOwnerActiveRecently(routerInput),
       });
 
       appendRouterUsageRecord(paths.routerUsagePath, {

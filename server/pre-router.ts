@@ -96,6 +96,185 @@ export interface PreRouterUsageRecord {
 
 const MAX_PRE_ROUTER_TOOL_ROUNDS = 3;
 const MAX_TOOL_OUTPUT_CHARS = 2400;
+const OWNER_RECENT_ACTIVE_WINDOW_SEC = 300;
+const MAX_SINGLE_ROUND_TIMEOUT_MS = 15_000;
+
+const PURE_ACK_PHRASES = new Set([
+  "好",
+  "好的",
+  "好哒",
+  "好滴",
+  "好嘞",
+  "好咧",
+  "好的呢",
+  "好呀",
+  "好啊",
+  "好吧",
+  "好嘞收到",
+  "好的收到",
+  "收到",
+  "收到啦",
+  "收到谢谢",
+  "收到了",
+  "谢谢",
+  "谢谢啦",
+  "多谢",
+  "感谢",
+  "感谢感谢",
+  "辛苦",
+  "辛苦了",
+  "辛苦啦",
+  "ok",
+  "okay",
+  "okk",
+  "okkk",
+  "thx",
+  "thanks",
+  "ty",
+  "nice",
+  "cool",
+  "roger",
+  "gotit",
+  "嗯",
+  "嗯嗯",
+  "嗯呢",
+  "嗯啊",
+  "哦",
+  "哦哦",
+  "行",
+  "行的",
+  "行吧",
+  "可以",
+  "可以的",
+  "没问题",
+  "没毛病",
+  "懂了",
+  "明白",
+  "明白了",
+  "了解",
+  "了解了",
+  "知道",
+  "知道了",
+  "高效",
+  "牛",
+  "牛逼",
+  "牛啊",
+  "牛的",
+  "赞",
+  "点赞",
+  "棒",
+  "太棒了",
+  "厉害",
+  "是这样的",
+  "是的",
+  "对",
+  "对的",
+  "没错",
+  "确实",
+  "妥",
+  "妥的",
+  "妥妥的",
+  "明白啦",
+  "好的明白",
+  "了解谢谢",
+  "1",
+  "+1",
+]);
+
+function normalizeTimestampToSeconds(ts: number): number {
+  if (!Number.isFinite(ts) || ts <= 0) return 0;
+  return ts > 10_000_000_000 ? Math.floor(ts / 1000) : Math.floor(ts);
+}
+
+/**
+ * Returns how many seconds ago the owner last sent a message in this chat before
+ * the current incoming batch, if within `windowSeconds` (default 300s).
+ */
+export function getOwnerRecentReplyGapSeconds(
+  input: Pick<PreRouterInput, "recentTimeline" | "incomingMessages">,
+  windowSeconds = OWNER_RECENT_ACTIVE_WINDOW_SEC,
+): number | null {
+  let lastOwnerSec = 0;
+  for (const m of input.recentTimeline) {
+    if (m.direction !== "out") continue;
+    const sec = normalizeTimestampToSeconds(m.createTime);
+    if (sec > lastOwnerSec) lastOwnerSec = sec;
+  }
+  if (lastOwnerSec <= 0) return null;
+
+  let incomingRefSec = 0;
+  for (const m of input.incomingMessages) {
+    const sec = normalizeTimestampToSeconds(m.timestamp);
+    if (sec > 0 && (incomingRefSec === 0 || sec < incomingRefSec)) {
+      incomingRefSec = sec;
+    }
+  }
+  if (incomingRefSec <= 0) {
+    incomingRefSec = Math.floor(Date.now() / 1000);
+  }
+  const gap = incomingRefSec - lastOwnerSec;
+  if (gap >= 0 && gap <= windowSeconds) {
+    return gap;
+  }
+  return null;
+}
+
+export function isOwnerActiveRecently(
+  input: Pick<PreRouterInput, "recentTimeline" | "incomingMessages">,
+  windowSeconds = OWNER_RECENT_ACTIVE_WINDOW_SEC,
+): boolean {
+  return getOwnerRecentReplyGapSeconds(input, windowSeconds) !== null;
+}
+
+export function isPureAckOrChatterText(raw: string): boolean {
+  const text = (raw || "").trim();
+  if (!text) return false;
+  if (/[?？]/.test(text)) return false;
+  if (/https?:\/\//i.test(text)) return false;
+  if (/\[(图片|文件|富文本|视频|语音|卡片|转发|合并转发|表情包)\]|imageKey=|fileKey=/i.test(text)) {
+    return false;
+  }
+
+  // Strip whitespace, punctuation, and emoji/pictographs
+  const stripped = text
+    .toLowerCase()
+    .replace(/[\s~`!！,，.。、;；:：'"“”‘’()（）【】[\]{}<>《》\-—_…·/\\|@#$%^&*]+/g, "")
+    .replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, "");
+
+  // Pure emoji / punctuation message
+  if (!stripped) return true;
+  if (stripped.length > 16) return false;
+  if (PURE_ACK_PHRASES.has(stripped)) return true;
+  // Pure repeated laugh/ack chars like "哈哈哈", "嗯嗯嗯", "666", "哦哦哦"
+  if (/^(哈+|嗯+|哦+|呵+|嘻+|6+|ok+|赞+)$/i.test(stripped)) return true;
+  return false;
+}
+
+/**
+ * Zero-latency deterministic guard executed before calling the pre-router LLM.
+ * Only intercepts strictly safe pure-ack / pure-emoji short messages when there
+ * is no inflight draft, no quoted message, and no direct @me mention.
+ */
+export function evaluateFastPreRouterRule(input: PreRouterInput): PreRouterDecision | null {
+  if (input.inflightDraft) return null;
+  if (input.quotedMessages && input.quotedMessages.length > 0) return null;
+  if (input.incomingMessages.length === 0 || input.incomingMessages.length > 2) return null;
+  if (input.incomingMessages.some((m) => m.atMe)) return null;
+
+  const allPureAck = input.incomingMessages.every((m) => isPureAckOrChatterText(m.content));
+  if (!allPureAck) return null;
+
+  return {
+    ok: true,
+    action: "ignore",
+    targetAgentId: null,
+    confidence: "high",
+    reason: "规则直拦：纯收尾/附和短消息",
+    usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+    toolCalls: 0,
+    latencyMs: 0,
+  };
+}
 
 export function appendRouterUsageRecord(logPath: string, record: PreRouterUsageRecord): void {
   if (!logPath) return;
@@ -223,9 +402,11 @@ export function buildPreRouterMessages(
 3. 如果需要回复，应该交给默认飞书助手（route_default），还是准确路由到候选列表中的某个特定工作会话（route_to_agent，例如跨会话主动提问回流或明确对应某个正在开发的前台工作会话）。
 
 严格遵守以下判断原则：
-- **宁可放行（route_default），不要误杀重要私聊或直接 @主人的实质问题**。
+- **宁可放行（route_default），不要误杀重要私聊或直接 @主人的实质问题**（如报错排查、贴链接/截图求查、询问需求进度/排期/方案结论等）。
 - **主人已亲自回复**：仔细核对「最近上下文（按时间顺序）」的时间戳、话题与发送者。如果「我(主人)」在本次待判定新消息之后已经针对同一问题/同一话题亲自回复过，应直接选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
-- 仅当你非常确定消息是纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”）、纯表情/点赞、群里别人在互聊与主人无关、群里其他人已经完整解答完毕、或主人已亲自回复过时，才选 \`ignore\`（或已有 inflight 时选 \`cancel_inflight_and_ignore\`）。
+- **实时私聊与闲聊避让**：如果「主人活跃状态」显示主人近几分钟内正亲自在此会话中实时对话，且本次新消息只是随口闲聊、吐槽、附和、进度寒暄，或没有明确要求查代码/查文档/排查线上问题的新诉求，应选 \`ignore\` 且 \`confidence: "high"\`，不要打断主人亲自聊天。
+- **对方答复主人提问**：如果「最近上下文」显示是主人刚才主动向对方提问，而本次新消息只是对方给出的答复、结论或补充说明，且没有反向向主人提问或指派新待办（也不匹配候选列表中的 \`outbound_inquiry\` 或 \`active_workspace\`），应选 \`ignore\` 且 \`confidence: "high"\`。
+- **纯收尾与群内无关消息**：纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”“高效”“是这样的”）、纯表情/点赞、群里别人在互聊与主人无关、或群里其他人已经完整解答完毕时，选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
 - 只有当消息内容与候选列表中某个 \`outbound_inquiry\` 或 \`active_workspace\` 明确高度相关时，才选 \`route_to_agent\`，且 \`targetAgentId\` 必须严格取自候选列表（或工具返回）的 \`agentId\`。
 - 若不确定，一律返回 \`route_default\` 且 \`confidence: "low"\` 或 \`"medium"\`。${toolHint}
 
@@ -238,6 +419,11 @@ export function buildPreRouterMessages(
   );
   if (input.followUpReason) {
     lines.push(`触发原因: 群聊续聊 (${input.followUpReason}，未直接 @主人)`);
+  }
+
+  const ownerGapSec = getOwnerRecentReplyGapSeconds(input);
+  if (ownerGapSec !== null) {
+    lines.push(`主人活跃状态: 主人于 ${ownerGapSec} 秒前刚亲自在此会话发言（实时对话中）`);
   }
 
   if (input.chatHistoryBrief?.trim()) {
@@ -365,7 +551,7 @@ export function parsePreRouterJson(
 
 export function shouldApplyPreRouterDecision(
   decision: Pick<PreRouterDecision, "ok" | "action" | "confidence" | "targetAgentId">,
-  options: { mode: "shadow" | "active"; isGroupFollowUp: boolean },
+  options: { mode: "shadow" | "active"; isGroupFollowUp: boolean; isOwnerActiveRecently?: boolean },
 ): boolean {
   if (!decision.ok || options.mode !== "active") return false;
   if (decision.action === "route_default") return false;
@@ -376,7 +562,10 @@ export function shouldApplyPreRouterDecision(
     return decision.confidence === "high" && Boolean(decision.targetAgentId);
   }
   if (decision.action === "ignore") {
-    return decision.confidence === "high" || (options.isGroupFollowUp && decision.confidence === "medium");
+    return (
+      decision.confidence === "high" ||
+      ((options.isGroupFollowUp || Boolean(options.isOwnerActiveRecently)) && decision.confidence === "medium")
+    );
   }
   return false;
 }
@@ -490,11 +679,12 @@ export async function runPreRouter(
   const baseUrl = (settings.preRouterEndpoint || "http://127.0.0.1:3425/v1").replace(/\/+$/, "");
   const endpoint = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`;
   const model = (settings.preRouterModel || "deepseek-chat").trim();
-  const totalTimeoutMs = Math.max(2000, Math.min(120_000, settings.preRouterTimeoutMs || 45_000));
+  const totalTimeoutMs = Math.max(2000, Math.min(120_000, settings.preRouterTimeoutMs || 20_000));
   const fetchFn: FetchLike = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
 
   const validCandidateIds = new Set(input.candidates.map((c) => c.agentId));
   let toolDefs = buildAvailableToolDefinitions(options.toolHandlers);
+  let useReasoningEffort = true;
   const messages: ChatMessage[] = buildPreRouterMessages(input, toolDefs.length > 0);
   const totalUsage: PreRouterUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
   let toolCallsCount = 0;
@@ -505,7 +695,7 @@ export async function runPreRouter(
   }
 
   const callCompletion = async (allowTools: boolean): Promise<{ ok: boolean; status: number; rawBody: string }> => {
-    const remainingMs = Math.max(1200, totalTimeoutMs - (Date.now() - startedAt));
+    const remainingMs = Math.max(1200, Math.min(MAX_SINGLE_ROUND_TIMEOUT_MS, totalTimeoutMs - (Date.now() - startedAt)));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
@@ -513,8 +703,11 @@ export async function runPreRouter(
         model,
         messages,
         temperature: 0,
-        max_tokens: 4096,
+        max_tokens: 1024,
       };
+      if (useReasoningEffort) {
+        payload.reasoning_effort = "low";
+      }
       if (allowTools && toolDefs.length > 0) {
         payload.tools = toolDefs;
         payload.tool_choice = "auto";
@@ -537,10 +730,16 @@ export async function runPreRouter(
       const allowTools = toolDefs.length > 0 && round < MAX_PRE_ROUTER_TOOL_ROUNDS;
       let resp = await callCompletion(allowTools);
 
-      // Graceful downgrade if endpoint does not support OpenAI tools parameter
-      if (!resp.ok && allowTools && (resp.status === 400 || resp.status === 422)) {
-        toolDefs = [];
-        resp = await callCompletion(false);
+      // Graceful downgrade if endpoint does not support reasoning_effort or tools parameter
+      if (!resp.ok && (resp.status === 400 || resp.status === 422)) {
+        if (useReasoningEffort) {
+          useReasoningEffort = false;
+          resp = await callCompletion(allowTools);
+        }
+        if (!resp.ok && allowTools && (resp.status === 400 || resp.status === 422)) {
+          toolDefs = [];
+          resp = await callCompletion(false);
+        }
       }
 
       if (!resp.ok) {

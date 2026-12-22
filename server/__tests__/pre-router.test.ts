@@ -6,6 +6,10 @@ import { afterEach, describe, it } from "node:test";
 import { larkInboxSettings } from "../../shared/contracts";
 import {
   appendRouterUsageRecord,
+  buildPreRouterMessages,
+  evaluateFastPreRouterRule,
+  isOwnerActiveRecently,
+  isPureAckOrChatterText,
   parsePreRouterJson,
   runPreRouter,
   shouldApplyPreRouterDecision,
@@ -314,5 +318,124 @@ describe("pre-router decision parsing, gating, execution, and usage logging", ()
     assert.equal(res.count, 1);
     assert.deepEqual(res.cancelledProcessingAgentIds, ["bg_agent_running_1"]);
     assert.equal(store.pendingCount(), 0);
+  });
+
+  it("fast-path intercepts pure ack/emoji short messages without blocking real questions or inflight drafts", () => {
+    assert.equal(isPureAckOrChatterText("好的收到"), true);
+    assert.equal(isPureAckOrChatterText("高效！"), true);
+    assert.equal(isPureAckOrChatterText("是这样的"), true);
+    assert.equal(isPureAckOrChatterText("👌👍"), true);
+    assert.equal(isPureAckOrChatterText("哈哈哈"), true);
+
+    // Must not intercept questions, links, media, or substantive statements
+    assert.equal(isPureAckOrChatterText("好的？"), false);
+    assert.equal(isPureAckOrChatterText("https://example.com"), false);
+    assert.equal(isPureAckOrChatterText("[图片] imageKey=abc"), false);
+    assert.equal(isPureAckOrChatterText("线上报错了你看看"), false);
+
+    const fastHit = evaluateFastPreRouterRule(
+      makeInput({
+        chatType: "p2p",
+        incomingMessages: [
+          { msgId: "m1", senderId: "u1", senderName: "马羽", content: "高效", timestamp: 1700000000, atMe: false },
+        ],
+      }),
+    );
+    assert.equal(fastHit?.action, "ignore");
+    assert.equal(fastHit?.confidence, "high");
+
+    // Bypass fast rule if inflightDraft exists, quoted message exists, or @me is present
+    assert.equal(
+      evaluateFastPreRouterRule(
+        makeInput({
+          inflightDraft: { draftId: "d1", status: "processing", agentId: "a1", summary: "working" },
+        }),
+      ),
+      null,
+    );
+    assert.equal(
+      evaluateFastPreRouterRule(
+        makeInput({
+          quotedMessages: [{ msgId: "q1", senderName: "我", content: "发一下链接" }],
+        }),
+      ),
+      null,
+    );
+    assert.equal(
+      evaluateFastPreRouterRule(
+        makeInput({
+          incomingMessages: [
+            { msgId: "m1", senderId: "u1", senderName: "张三", content: "好的", timestamp: 1700000000, atMe: true },
+          ],
+        }),
+      ),
+      null,
+    );
+  });
+
+  it("detects recent owner activity, injects hint into prompt, and allows medium-confidence ignore", () => {
+    const activeInput = makeInput({
+      chatType: "p2p",
+      recentTimeline: [
+        { msgId: "o1", senderName: "我", direction: "out", content: "重启下试试", createTime: 1700000000 },
+      ],
+      incomingMessages: [
+        { msgId: "m1", senderId: "u1", senderName: "胡雅蓉", content: "重启了还是不行好烦", timestamp: 1700000090, atMe: false },
+      ],
+    });
+    assert.equal(isOwnerActiveRecently(activeInput), true);
+    const msgs = buildPreRouterMessages(activeInput);
+    assert.ok(msgs[1].content.includes("主人于 90 秒前刚亲自在此会话发言"));
+
+    assert.equal(
+      shouldApplyPreRouterDecision(
+        { ok: true, action: "ignore", confidence: "medium", targetAgentId: null },
+        { mode: "active", isGroupFollowUp: false, isOwnerActiveRecently: true },
+      ),
+      true,
+    );
+
+    // Stale owner message (>5m ago) should not count as active recently
+    const staleInput = makeInput({
+      chatType: "p2p",
+      recentTimeline: [
+        { msgId: "o1", senderName: "我", direction: "out", content: "早安", createTime: 1700000000 },
+      ],
+      incomingMessages: [
+        { msgId: "m1", senderId: "u1", senderName: "胡雅蓉", content: "帮我看下这个", timestamp: 1700001000, atMe: false },
+      ],
+    });
+    assert.equal(isOwnerActiveRecently(staleInput), false);
+  });
+
+  it("sends reasoning_effort=low and gracefully downgrades on HTTP 400", async () => {
+    const defaults = larkInboxSettings.schema.parse({});
+    const bodies: Array<Record<string, unknown>> = [];
+    const decision = await runPreRouter(makeInput(), defaults, {
+      fetchImpl: async (_url, init) => {
+        const parsedBody = JSON.parse(init?.body || "{}") as Record<string, unknown>;
+        bodies.push(parsedBody);
+        if ("reasoning_effort" in parsedBody) {
+          return { ok: false, status: 400, text: async () => "unsupported parameter: reasoning_effort" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                { message: { content: '{"action":"ignore","targetAgentId":null,"confidence":"high","reason":"纯收尾"}' } },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+            }),
+        };
+      },
+    });
+    assert.equal(decision.ok, true);
+    assert.equal(decision.action, "ignore");
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].reasoning_effort, "low");
+    assert.equal(bodies[0].max_tokens, 1024);
+    assert.equal("reasoning_effort" in bodies[1], false);
   });
 });
