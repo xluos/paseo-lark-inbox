@@ -1841,8 +1841,40 @@ export default function contribute(server: PluginServerContext) {
     return report;
   });
 
-  // Local Unix-socket IPC bridge so sibling Paseo plugins (e.g. command-board) can execute
-  // draft/inquiry actions directly against the live in-memory DraftStore & InquiryStore.
+  const larkToolByName = new Map(larkTools.map((tool) => [tool.name, tool]));
+  const executeExternalLarkTool = async (
+    toolName: string,
+    rawInput: Record<string, unknown>,
+    cwd?: string,
+  ): Promise<{ ok: boolean; text?: string; structuredContent?: unknown; error?: string }> => {
+    const tool = larkToolByName.get(toolName);
+    if (!tool) {
+      return { ok: false, error: `tool not found: ${toolName}` };
+    }
+    const parsed = tool.input.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: parsed.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; "),
+      };
+    }
+    const execCtx = {
+      agent: {
+        id: "external-mcp",
+        cwd: typeof cwd === "string" && cwd.trim() ? cwd.trim() : undefined,
+      },
+    } as unknown as Parameters<typeof tool.execute>[1];
+    const out = await tool.execute(parsed.data as never, execCtx);
+    return {
+      ok: true,
+      text: out?.text ?? "",
+      structuredContent: out?.structuredContent,
+    };
+  };
+
+  // Local Unix-socket IPC bridge so sibling Paseo plugins (e.g. command-board) and external
+  // local clients (e.g. Terminal Claude Code via mcp-server.mjs) can execute actions against
+  // the live in-memory DraftStore, InquiryStore, settings, and Lark toolset.
   const ipcSocketPath = path.join(resolvePaths(settings).larkxHome, "paseo_lark_inbox.sock");
   let ipcServer: http.Server | null = null;
   try {
@@ -1868,6 +1900,7 @@ export default function contribute(server: PluginServerContext) {
           try {
             const payload = JSON.parse(body || "{}") as Record<string, unknown>;
             const action = typeof payload.action === "string" ? payload.action : "";
+            const callerCwd = typeof payload.cwd === "string" ? payload.cwd : undefined;
             let result: unknown;
             if (action === "approve") {
               result = await executeApproveDraft({
@@ -1905,6 +1938,77 @@ export default function contribute(server: PluginServerContext) {
                 chatId: String(payload.chatId ?? ""),
                 inquiryId: typeof payload.inquiryId === "string" ? payload.inquiryId : undefined,
               });
+            } else if (action === "bound_chats") {
+              const paths = resolvePaths(settings);
+              const acct = readLocalAccountInfo(paths, settings.region);
+              const boundChats = resolveChatsBoundToAgent(
+                settings,
+                { cwd: callerCwd },
+                (cid) =>
+                  resolveChatMetaFromDb(paths.dbPath, cid, acct.userId) ??
+                  resolveCachedChatMeta(paths.entityLabelsPath, cid),
+              );
+              const text =
+                boundChats.length === 0
+                  ? `当前目录（${callerCwd || "未提供"}）未绑定任何飞书会话，可调用 lark_search_chats 搜索目标群聊或联系人。`
+                  : `当前目录已绑定的飞书会话 (${boundChats.length}):\n${boundChats
+                      .map((c) => `- 「${c.chatName}」（${c.chatType}，chat_id=${c.chatId}）`)
+                      .join("\n")}`;
+              result = {
+                ok: true,
+                text,
+                structuredContent: { cwd: callerCwd ?? "", boundChats },
+              };
+            } else if (action === "search_chats") {
+              result = await executeExternalLarkTool(
+                "lark_search_chats",
+                {
+                  ...(payload.query !== undefined ? { query: payload.query } : {}),
+                  ...(payload.online !== undefined ? { online: payload.online } : {}),
+                  ...(payload.includeNonWhitelisted !== undefined
+                    ? { includeNonWhitelisted: payload.includeNonWhitelisted }
+                    : {}),
+                },
+                callerCwd,
+              );
+            } else if (action === "read_messages") {
+              result = await executeExternalLarkTool(
+                "lark_read_messages",
+                {
+                  chatId: payload.chatId,
+                  ...(payload.limit !== undefined ? { limit: payload.limit } : {}),
+                  ...(payload.anchor !== undefined ? { anchor: payload.anchor } : {}),
+                  ...(payload.afterMsgId !== undefined ? { afterMsgId: payload.afterMsgId } : {}),
+                },
+                callerCwd,
+              );
+            } else if (action === "download_image") {
+              result = await executeExternalLarkTool(
+                "lark_download_message_image",
+                {
+                  msgId: payload.msgId,
+                  ...(payload.chatId !== undefined ? { chatId: payload.chatId } : {}),
+                },
+                callerCwd,
+              );
+            } else if (action === "ask_chat") {
+              // External MCP callers send without reply-tracking / callback monitoring
+              result = await executeExternalLarkTool(
+                "lark_ask_chat",
+                {
+                  chatId: payload.chatId,
+                  text: payload.text,
+                  ...(payload.chatName !== undefined ? { chatName: payload.chatName } : {}),
+                  ...(payload.chatType !== undefined ? { chatType: payload.chatType } : {}),
+                  ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
+                  ...(payload.anchor !== undefined ? { anchor: payload.anchor } : {}),
+                  ...(payload.quoteMsgId !== undefined ? { quoteMsgId: payload.quoteMsgId } : {}),
+                  ...(payload.replyMode !== undefined ? { replyMode: payload.replyMode } : {}),
+                  ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+                  trackReply: false,
+                },
+                callerCwd,
+              );
             } else {
               res.writeHead(400, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: false, error: `unknown action: ${action}` }));

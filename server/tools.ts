@@ -359,26 +359,54 @@ export function createLarkAgentTools(deps: {
   >();
   const readMessagesTool = defineAgentTool({
     name: "lark_read_messages",
-    description: "只读查询指定飞书会话（或话题）的最近本地消息记录，用于补充回复上下文。",
+    description:
+      "只读查询指定飞书会话（或话题）的最近本地消息记录，用于补充回复上下文或查看发完消息后的后续回复。",
     input: z.object({
       chatId: z.string().min(1).describe("飞书会话 chat_id"),
       limit: z.number().int().min(1).max(50).default(20).describe("拉取条数，默认 20"),
       anchor: z.string().optional().describe("话题根消息 ID（可选）"),
+      afterMsgId: z
+        .string()
+        .optional()
+        .describe("可选：只返回该 msg_id 之后的新消息（适合发完消息后查看对方后续回复）"),
     }),
-    async execute({ chatId, limit, anchor }) {
+    async execute({ chatId, limit, anchor, afterMsgId }) {
       const paths = resolvePaths(deps.getSettings());
-      const messages = readRecentMessages(paths.dbPath, chatId, limit, anchor);
+      const trimmedAfter = afterMsgId?.trim() || "";
+      const fetchLimit = trimmedAfter ? Math.min(100, Math.max(limit * 2, 50)) : limit;
+      const fetched = readRecentMessages(paths.dbPath, chatId, fetchLimit, anchor);
+      let messages = fetched;
+      if (trimmedAfter) {
+        const idx = fetched.findIndex((m) => m.msgId === trimmedAfter);
+        if (idx >= 0) {
+          messages = fetched.slice(idx + 1, idx + 1 + limit);
+        } else if (/^\d+$/.test(trimmedAfter)) {
+          const afterBig = BigInt(trimmedAfter);
+          messages = fetched
+            .filter((m) => /^\d+$/.test(m.msgId) && BigInt(m.msgId) > afterBig)
+            .slice(-limit);
+        } else {
+          messages = [];
+        }
+      }
       return {
         text:
           messages.length === 0
-            ? `会话 ${chatId} 暂无本地消息记录。`
+            ? trimmedAfter
+              ? `会话 ${chatId} 在 msg_id=${trimmedAfter} 之后暂无新消息。`
+              : `会话 ${chatId} 暂无本地消息记录。`
             : messages
                 .map(
                   (m) =>
                     `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
                 )
                 .join("\n"),
-        structuredContent: { chatId, count: messages.length, messages },
+        structuredContent: {
+          chatId,
+          count: messages.length,
+          ...(trimmedAfter ? { afterMsgId: trimmedAfter } : {}),
+          messages,
+        },
       };
     },
   });
