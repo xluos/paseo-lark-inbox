@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -96,8 +97,14 @@ export interface BoundChatSummary {
 function normalizeWorkspacePath(rawPath?: string | null): string {
   const expanded = expandHome(rawPath ?? "").trim();
   if (!expanded) return "";
-  if (expanded === "/") return "/";
-  return expanded.replace(/\/+$/, "");
+  let resolved = expanded;
+  try {
+    resolved = realpathSync(expanded);
+  } catch {
+    // keep expanded path if target does not exist locally
+  }
+  if (resolved === "/") return "/";
+  return resolved.replace(/\/+$/, "");
 }
 
 export function hasExplicitChatBinding(binding?: ChatWorkspaceBinding | null): boolean {
