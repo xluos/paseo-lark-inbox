@@ -28,6 +28,7 @@ import {
   ignoreDraftRpc,
   inboxWatch,
   larkInboxSettings,
+  mergeAutoAllowedGroupChatIds,
   promoteSessionRpc,
   pruneStaleBoundAgentsFromChatWorkspaces,
   reactDraftRpc,
@@ -141,7 +142,9 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
   const drafts = snapshot?.drafts ?? [];
   const activeInquiries = snapshot?.activeInquiries ?? [];
   const staleBoundAgentIds = snapshot?.staleBoundAgentIds ?? [];
+  const autoAllowedGroupChatIds = snapshot?.autoAllowedGroupChatIds ?? [];
   const lastPrunedStaleKeyRef = useRef("");
+  const lastAutoAllowKeyRef = useRef("");
 
   // Automatically persist cleanup of archived/deleted bound foreground agentIds
   useEffect(() => {
@@ -163,6 +166,24 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
       settingsState.revision,
     );
   }, [settingsState, staleBoundAgentIds]);
+
+  // Automatically persist groups whitelisted by owner /ai commands into groupAllowChatIds
+  useEffect(() => {
+    if (settingsState.status !== "ready" || settingsState.saving) return;
+    if (autoAllowedGroupChatIds.length === 0) return;
+    const merged = mergeAutoAllowedGroupChatIds(settingsState.values, autoAllowedGroupChatIds);
+    if (!merged.changed) return;
+    const attemptKey = `${settingsState.revision}:${autoAllowedGroupChatIds.join(",")}`;
+    if (lastAutoAllowKeyRef.current === attemptKey) return;
+    lastAutoAllowKeyRef.current = attemptKey;
+    void settingsState.save(
+      {
+        ...settingsState.values,
+        groupAllowChatIds: merged.nextCsv,
+      },
+      settingsState.revision,
+    );
+  }, [settingsState, autoAllowedGroupChatIds]);
 
   const getEffectiveChatBinding = useCallback(
     (chatId: string): ChatWorkspaceBinding | null => {

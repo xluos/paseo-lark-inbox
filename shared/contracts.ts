@@ -400,6 +400,35 @@ export function getChannelExcludeChatIds(
   return [...merged];
 }
 
+export function mergeAutoAllowedGroupChatIds(
+  settings: Pick<
+    LarkInboxSettings,
+    "groupAllowChatIds" | "groupExcludeChatIds" | "excludeChats" | "autoReplyExcludeChats"
+  >,
+  extraGroupIds: readonly string[] | ReadonlySet<string>,
+): { changed: boolean; nextCsv: string; addedIds: string[] } {
+  const existing = splitIdCsv(settings.groupAllowChatIds);
+  const existingSet = new Set(existing);
+  const excludedSet = new Set([
+    ...splitIdCsv(settings.excludeChats),
+    ...splitIdCsv(settings.groupExcludeChatIds),
+    ...splitIdCsv(settings.autoReplyExcludeChats),
+  ]);
+  const addedIds: string[] = [];
+  for (const raw of extraGroupIds) {
+    const id = (raw ?? "").trim();
+    if (!id || existingSet.has(id) || excludedSet.has(id)) continue;
+    existingSet.add(id);
+    existing.push(id);
+    addedIds.push(id);
+  }
+  return {
+    changed: addedIds.length > 0,
+    nextCsv: existing.join(", "),
+    addedIds,
+  };
+}
+
 export const IncomingMessageSchema = z.object({
   msgId: z.string(),
   senderId: z.string(),
@@ -492,6 +521,7 @@ export const InboxSnapshotSchema = z.object({
   drafts: z.array(DraftItemSchema),
   activeInquiries: z.array(ActiveInquirySummarySchema).default([]),
   staleBoundAgentIds: z.array(z.string()).default([]),
+  autoAllowedGroupChatIds: z.array(z.string()).default([]),
   status: BridgeStatusSchema,
 });
 export type InboxSnapshot = z.infer<typeof InboxSnapshotSchema>;

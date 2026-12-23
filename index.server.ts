@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -19,6 +19,7 @@ import {
   listProjectsRpc,
   listProviderModelsRpc,
   listWorkspacesRpc,
+  mergeAutoAllowedGroupChatIds,
   promoteSessionRpc,
   reactDraftRpc,
   reviseDraftRpc,
@@ -121,8 +122,88 @@ export default function contribute(server: PluginServerContext) {
   const externalTurnGuard = new ExternalTurnGuard();
   const knownAssistantIds = new Set<string>();
   const staleBoundAgentIds = new Set<string>();
+  const pendingAutoAllowGroupIds = new Set<string>();
+  let autoAllowGroupsLoadedPath = "";
   const workspaceProjectCache = new Map<string, string>();
   const snapshotSubscribers = new Set<(snapshot: InboxSnapshot) => void>();
+
+  const loadPendingAutoAllowGroups = (filePath: string) => {
+    if (autoAllowGroupsLoadedPath === filePath) return;
+    autoAllowGroupsLoadedPath = filePath;
+    pendingAutoAllowGroupIds.clear();
+    if (!existsSync(filePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { chatIds?: unknown };
+      if (Array.isArray(parsed.chatIds)) {
+        for (const raw of parsed.chatIds) {
+          if (typeof raw === "string" && raw.trim()) {
+            pendingAutoAllowGroupIds.add(raw.trim());
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt file
+    }
+  };
+
+  const savePendingAutoAllowGroups = (filePath: string) => {
+    if (!filePath) return;
+    try {
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ chatIds: [...pendingAutoAllowGroupIds].sort() }, null, 2), "utf8");
+      renameSync(tmp, filePath);
+    } catch {
+      // non-fatal
+    }
+  };
+
+  const reconcilePendingAutoAllowGroups = () => {
+    const paths = resolvePaths(settings);
+    loadPendingAutoAllowGroups(paths.autoAllowGroupsPath);
+    if (pendingAutoAllowGroupIds.size === 0) return;
+    const merged = mergeAutoAllowedGroupChatIds(settings, pendingAutoAllowGroupIds);
+    const stillPending = new Set(merged.addedIds);
+    let changed = false;
+    for (const id of [...pendingAutoAllowGroupIds]) {
+      if (!stillPending.has(id)) {
+        pendingAutoAllowGroupIds.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      savePendingAutoAllowGroups(paths.autoAllowGroupsPath);
+    }
+  };
+
+  const getEffectiveSettings = (): LarkInboxSettings => {
+    if (pendingAutoAllowGroupIds.size === 0) return settings;
+    const merged = mergeAutoAllowedGroupChatIds(settings, pendingAutoAllowGroupIds);
+    if (!merged.changed) return settings;
+    return {
+      ...settings,
+      groupAllowChatIds: merged.nextCsv,
+    };
+  };
+
+  const maybeAutoAllowGroupAfterSelfCommand = (chatId: string, chatName: string, chatType: string) => {
+    if (chatType !== "group" && chatType !== "topic_group") return;
+    const cid = chatId.trim();
+    if (!cid) return;
+    const paths = resolvePaths(settings);
+    loadPendingAutoAllowGroups(paths.autoAllowGroupsPath);
+    const merged = mergeAutoAllowedGroupChatIds(settings, [cid]);
+    if (!merged.changed) return;
+    if (pendingAutoAllowGroupIds.has(cid)) return;
+    pendingAutoAllowGroupIds.add(cid);
+    savePendingAutoAllowGroups(paths.autoAllowGroupsPath);
+    console.log(
+      `[lark-inbox] auto-whitelisted group "${chatName || cid}" (${cid}) after owner /ai command`,
+    );
+    scheduleBroadcast();
+  };
+
+  loadPendingAutoAllowGroups(initialPaths.autoAllowGroupsPath);
 
   const resolveProjectIdForWorkspace = async (
     workspaceId: string | null | undefined,
@@ -159,6 +240,7 @@ export default function contribute(server: PluginServerContext) {
         drafts: snap.drafts,
         activeInquiries: snap.activeInquiries,
         staleBoundAgentIds: snap.staleBoundAgentIds,
+        autoAllowedGroupChatIds: snap.autoAllowedGroupChatIds,
         status: { ...snap.status, lastPollAt: null },
       });
       if (key === lastBroadcastKey) return;
@@ -256,7 +338,7 @@ export default function contribute(server: PluginServerContext) {
   const selfCommandReactions = new SelfCommandReactionTracker();
   const processingDraftToSelfCmdMsg = new Map<string, string>();
   const bridge = new LarkMessageBridge({
-    getSettings: () => settings,
+    getSettings: () => getEffectiveSettings(),
     findPendingDraftId: (chatId, anchor) => store.findPendingByGroup(chatId, anchor)?.id ?? null,
     getGroupAutoReplyState: (chatId, anchor) => store.getGroupAutoReplyState(chatId, anchor),
     isBoundAgentStale: (agentId) => staleBoundAgentIds.has(agentId),
@@ -836,6 +918,9 @@ export default function contribute(server: PluginServerContext) {
       });
       if (batch.isSelfCommand && batch.selfCommandMsgId) {
         const isReactionTrigger = Boolean(batch.selfCommandTriggerReaction);
+        if (!isReactionTrigger) {
+          maybeAutoAllowGroupAfterSelfCommand(batch.chatId, batch.chatName, batch.chatType);
+        }
         if (isReactionTrigger || !settings.selfCommandAutoRecall) {
           processingDraftToSelfCmdMsg.set(item.id, batch.selfCommandMsgId);
           void selfCommandReactions.markProcessing({
@@ -1012,6 +1097,7 @@ export default function contribute(server: PluginServerContext) {
       drafts: enrichedDrafts,
       activeInquiries,
       staleBoundAgentIds: getActiveStaleBoundAgentIds(),
+      autoAllowedGroupChatIds: [...pendingAutoAllowGroupIds].sort(),
       status: buildStatus(),
     };
   };
@@ -1138,6 +1224,7 @@ export default function contribute(server: PluginServerContext) {
     chatRouter.setMapPath(paths.chatAgentsPath);
     inquiryStore.setStorePath(paths.inquiriesPath);
     sessionAffinity.setStorePath(paths.sessionAffinityPath);
+    reconcilePendingAutoAllowGroups();
     const acct = readLocalAccountInfo(paths, settings.region);
     if (settings.enabled && settings.autoManageListener) {
       listener.start(paths, settings.region, acct.authenticated);
@@ -1182,7 +1269,7 @@ export default function contribute(server: PluginServerContext) {
 
   const larkTools = createLarkAgentTools({
     server,
-    getSettings: () => settings,
+    getSettings: () => getEffectiveSettings(),
     store,
     bridge,
     inquiryStore,

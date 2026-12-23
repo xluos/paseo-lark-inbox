@@ -18,6 +18,7 @@ export interface ResolvedPaths {
   chatSessionsDir: string;
   inquiriesPath: string;
   sessionAffinityPath: string;
+  autoAllowGroupsPath: string;
   entityLabelsPath: string;
   mediaCacheDir: string;
   routerUsagePath: string;
@@ -80,6 +81,7 @@ export function resolvePaths(settings: LarkInboxSettings): ResolvedPaths {
     chatSessionsDir: path.join(larkxHome, "paseo_chat_sessions"),
     inquiriesPath: path.join(larkxHome, "paseo_outbound_inquiries.json"),
     sessionAffinityPath: path.join(larkxHome, "paseo_session_affinity.json"),
+    autoAllowGroupsPath: path.join(larkxHome, "paseo_auto_allow_groups.json"),
     entityLabelsPath: path.join(larkxHome, "paseo_entity_labels.json"),
     mediaCacheDir: path.join(larkxHome, "paseo_media_cache"),
     routerUsagePath: path.join(larkxHome, "paseo_router_usage.jsonl"),

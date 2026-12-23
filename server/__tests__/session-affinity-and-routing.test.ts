@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
-import { larkInboxSettings } from "../../shared/contracts";
+import { larkInboxSettings, mergeAutoAllowedGroupChatIds } from "../../shared/contracts";
 import {
   buildInquiryReplyPrompt,
   LarkMessageBridge,
@@ -399,5 +399,48 @@ describe("session-chat affinity store and multi-session routing", () => {
     assert.equal(defaultCalls.length, 0);
 
     db.close();
+  });
+
+  it("auto-merges /ai-triggered groups into groupAllowChatIds while respecting explicit exclusions", () => {
+    const base = larkInboxSettings.schema.parse({
+      groupMode: "allowlist_auto",
+      groupAllowChatIds: "g_1, g_2",
+      groupExcludeChatIds: "g_blocked",
+      excludeChats: "g_global_excluded",
+    });
+
+    const merged = mergeAutoAllowedGroupChatIds(base, [
+      "g_2", // already present
+      "g_new_ai",
+      "g_blocked", // explicitly excluded
+      "g_global_excluded", // globally excluded
+    ]);
+    assert.equal(merged.changed, true);
+    assert.deepEqual(merged.addedIds, ["g_new_ai"]);
+    assert.equal(merged.nextCsv, "g_1, g_2, g_new_ai");
+
+    // Effective settings immediately pass allowlist trigger check for the newly added group
+    const effective = { ...base, groupAllowChatIds: merged.nextCsv };
+    assert.equal(
+      matchesMessageTriggerRules(
+        effective,
+        {
+          chatType: "group",
+          chatId: "g_new_ai",
+          senderId: "u_peer",
+          senderName: "同事",
+          content: "@徐帅武 帮看下",
+          atMe: true,
+          atMeDirect: true,
+          atAll: false,
+        },
+        false,
+        false,
+      ),
+      true,
+    );
+
+    // Re-merging after sync produces changed=false so user removal later won't re-add
+    assert.equal(mergeAutoAllowedGroupChatIds(effective, ["g_new_ai"]).changed, false);
   });
 });
