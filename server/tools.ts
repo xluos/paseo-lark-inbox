@@ -68,6 +68,7 @@ export const GENERAL_LARK_TOOL_NAMES = new Set([
   "lark_search_chats",
   "lark_read_messages",
   "lark_download_message_image",
+  "lark_upsert_draft",
   "lark_ask_chat",
   "lark_untrack_chat",
 ]);
@@ -77,7 +78,8 @@ export const GENERAL_AGENT_LARK_HINT = [
   "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、去某个群里问问题、或查飞书聊天记录时，统一使用插件提供的 `lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`、`lark_untrack_chat` 工具，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
   "- 搜群时 `lark_search_chats` 默认只返回已配置白名单内的群聊（不在白名单的群无需再找）；如需给主人明确指定的联系人发私聊，同样先用 `lark_search_chats` 获取 `chatId`。",
   "- 当聊天记录中出现 `[图片]` 或截图时，可先从 `lark_read_messages` 拿到对应消息的 `msg_id`，再调用 `lark_download_message_image` 下载到本地后直接读图查看。",
-  "- 调用 `lark_ask_chat` 会直接以主人身份发送（自动附带配置的末尾署名），且发出后默认自动追踪对方回复并回流唤醒当前会话；若本次发的是收尾/致谢/不需要继续跟进的消息，请传 `trackReply: false`（会自动解除之前对该会话的追踪）；若事情已结束无需再收回复，也可直接调用 `lark_untrack_chat` 停止追踪。群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，不要客服腔。",
+  "- 调用 `lark_ask_chat` 会直接以主人身份发送（自动附带配置的末尾署名），且发出后默认自动追踪对方回复并回流唤醒当前会话；若对方只是回「好/收到/我看下/稍等」等过渡确认、后续还会回来验收或反馈，请**不要**过早调用 `lark_untrack_chat`；只有事项彻底完结时才传 `trackReply: false` 或调用 `lark_untrack_chat` 停止追踪。群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，不要客服腔。",
+  "- 若当前回合由外部飞书来信（`<feishu_messages>`）经前置路由分派到本会话，请调用 `lark_upsert_draft` 提交回复草稿（严禁在该回合直接调用 `lark_ask_chat` 外发）。",
 ].join("\n");
 
 export interface AgentBindingContext {
@@ -354,6 +356,13 @@ export function createLarkAgentTools(deps: {
   pullSelfReactions?: typeof pullSelfReactionsForMessages;
   downloadMessageImages?: typeof downloadLarkMessageImages;
   onSelfCommandDone?: (info: { groupKey: string; selfCommandMsgId?: string }) => Promise<void> | void;
+  onOutboundChatSent?: (info: {
+    agentId: string;
+    chatId: string;
+    chatName: string;
+    topic: string;
+    trackReply: boolean;
+  }) => void;
   isExternalIncomingTurn?: (agentId: string) => boolean;
 }) {
   const sendReplyFn = deps.sendReply ?? sendLarkReply;
@@ -1445,6 +1454,13 @@ export function createLarkAgentTools(deps: {
         } else if (!input.trackReply && deps.inquiryStore) {
           deps.inquiryStore.removeByChat(input.chatId, agent.id);
         }
+        deps.onOutboundChatSent?.({
+          agentId: agent.id,
+          chatId: input.chatId,
+          chatName,
+          topic: input.reason.trim() || input.text.slice(0, 120),
+          trackReply: input.trackReply,
+        });
         await deps.server.notifications
           .send({
             title: `已代发飞书消息：${chatName}`,
@@ -1505,7 +1521,7 @@ export function createLarkAgentTools(deps: {
   const untrackChatTool = defineAgentTool({
     name: "lark_untrack_chat",
     description:
-      "停止当前会话对指定飞书联系人或群聊的回复追踪。当之前通过 lark_ask_chat 发起的沟通已经结束、不再需要对方后续消息回流到当前会话时调用。",
+      "停止当前会话对指定飞书联系人或群聊的回复追踪。仅当之前发起的事项已彻底完结、不再期待对方验收或后续反馈时调用；对方仅回「好/收到/我看下」等过渡确认时请勿过早调用。",
     input: z.object({
       chatId: z.string().min(1).describe("要停止追踪的飞书会话纯数字 chat_id"),
     }),

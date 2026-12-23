@@ -67,6 +67,7 @@ import { expandHome, parseCsvList, readLocalAccountInfo, resolvePaths, type Reso
 import {
   appendRouterUsageRecord,
   evaluateFastPreRouterRule,
+  hasIncomingMediaLinkOrQuestion,
   isOwnerActiveRecently,
   runPreRouter,
   shouldApplyPreRouterDecision,
@@ -74,6 +75,13 @@ import {
   type PreRouterInput,
 } from "./server/pre-router";
 import { SelfCommandReactionTracker } from "./server/self-command-reaction";
+import {
+  ChatSessionAffinityStore,
+  DEFAULT_AFFINITY_RETENTION_MS,
+  formatRelativeAgeZh,
+  rankChatAffinityRecords,
+  type ChatSessionAffinityRecord,
+} from "./server/session-affinity";
 import {
   findP2pChatIdBySenderId,
   hasOwnerManualReplyAfter,
@@ -109,6 +117,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new DraftStore(initialPaths.statePath);
   const chatRouter = new ChatAgentRouter(initialPaths.chatAgentsPath);
   const inquiryStore = new OutboundInquiryStore(initialPaths.inquiriesPath);
+  const sessionAffinity = new ChatSessionAffinityStore(initialPaths.sessionAffinityPath);
   const externalTurnGuard = new ExternalTurnGuard();
   const knownAssistantIds = new Set<string>();
   const staleBoundAgentIds = new Set<string>();
@@ -234,6 +243,15 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  const isForegroundAffinityEligibleAgent = (agentId: string): boolean => {
+    const id = agentId.trim();
+    if (!id || id === "external-mcp") return false;
+    if (staleBoundAgentIds.has(id)) return false;
+    if (settings.targetAgentId && id === settings.targetAgentId) return false;
+    if (chatRouter.isKnownAgent(id) && !isBoundForegroundAgent(id)) return false;
+    return true;
+  };
+
   const listener = new ListenerManager(scheduleBroadcast);
   const selfCommandReactions = new SelfCommandReactionTracker();
   const processingDraftToSelfCmdMsg = new Map<string, string>();
@@ -241,13 +259,44 @@ export default function contribute(server: PluginServerContext) {
     getSettings: () => settings,
     findPendingDraftId: (chatId, anchor) => store.findPendingByGroup(chatId, anchor)?.id ?? null,
     getGroupAutoReplyState: (chatId, anchor) => store.getGroupAutoReplyState(chatId, anchor),
+    isBoundAgentStale: (agentId) => staleBoundAgentIds.has(agentId),
+    hasRecentChatAffinity: (chatId) => {
+      if (sessionAffinity.hasRecentAffinity(chatId)) return true;
+      if (
+        inquiryStore
+          .listActive({ includeSilent: true })
+          .some((i) => i.chatId === chatId && isForegroundAffinityEligibleAgent(i.originAgentId))
+      ) {
+        return true;
+      }
+      const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+      return store
+        .list()
+        .some(
+          (d) =>
+            d.chatId === chatId &&
+            Boolean(d.originAgentId) &&
+            isForegroundAffinityEligibleAgent(d.originAgentId || "") &&
+            d.updatedAt >= cutoff,
+        );
+    },
     matchInquiry: (msg, isGroupFollowUp) => inquiryStore.matchIncoming(msg, { isGroupFollowUp }),
     dispatchToInquiry: async ({ inquiry, prompt, paths }) => {
       const res = await chatRouter.sendToAgentById(inquiry.originAgentId, prompt, paths);
       if (res.ok) {
         inquiryStore.recordReply(inquiry.id);
+        if (isForegroundAffinityEligibleAgent(inquiry.originAgentId)) {
+          sessionAffinity.recordInteraction({
+            chatId: inquiry.chatId,
+            chatName: inquiry.chatName,
+            agentId: inquiry.originAgentId,
+            source: "inquiry_reply",
+            topic: inquiry.topicText || inquiry.questionText,
+          });
+        }
       } else if (/not found|archived|unknown agent/i.test(res.output)) {
         inquiryStore.remove(inquiry.id);
+        sessionAffinity.removeAgent(inquiry.originAgentId);
       }
       return res;
     },
@@ -334,62 +383,242 @@ export default function contribute(server: PluginServerContext) {
           }
         : null;
 
-      // Candidate index: all active outbound inquiries (same-chat prioritized, cross-chat included) + recent foreground Paseo sessions
-      const candidates: PreRouterCandidateSession[] = [];
-      const seenCandidateIds = new Set<string>();
-      const allInquiries = inquiryStore.listActive().sort((a, b) => {
-        const aSame = a.chatId === batch.chatId ? 0 : 1;
-        const bSame = b.chatId === batch.chatId ? 0 : 1;
-        if (aSame !== bSame) return aSame - bSame;
-        return b.createdAt - a.createdAt;
-      });
-      for (const inq of allInquiries) {
-        if (seenCandidateIds.has(inq.originAgentId)) continue;
-        seenCandidateIds.add(inq.originAgentId);
-        candidates.push({
-          agentId: inq.originAgentId,
-          kind: "outbound_inquiry",
-          title: `主动提问回流 · ${inq.chatName || inq.chatId}${inq.chatId !== batch.chatId ? " (跨会话)" : ""}`,
-          summary: inq.topicText || inq.questionText,
+      // Candidate index:
+      // 1) Foreground sessions that recently interacted with this exact chatId (from affinity ledger,
+      //    active + silent 48h outbound inquiries, recent outbound drafts backfill, and promoted-from-chat).
+      // 2) Cross-chat active outbound inquiries + other recently active foreground Paseo sessions.
+      const nowMs = Date.now();
+      const foregroundInquiryIds = new Set(inquiryStore.listActive().map((i) => i.id));
+      const allInquiries = inquiryStore
+        .listActive({ includeSilent: true })
+        .sort((a, b) => {
+          const aSame = a.chatId === batch.chatId ? 0 : 1;
+          const bSame = b.chatId === batch.chatId ? 0 : 1;
+          if (aSame !== bSame) return aSame - bSame;
+          return b.createdAt - a.createdAt;
         });
-      }
 
       const livePaseo = chatRouter.getPaseo();
-      const foregroundAgents: Array<{ id: string; title: string; cwd: string; updatedAt: string; status: string }> = [];
+      const foregroundAgents: Array<{
+        id: string;
+        title: string;
+        cwd: string;
+        updatedAt: string;
+        updatedAtMs: number;
+        status: string;
+        promotedFromChatId: string;
+      }> = [];
+      const foregroundAgentById = new Map<string, (typeof foregroundAgents)[number]>();
+      let liveAgentsLoaded = false;
       if (livePaseo) {
         try {
           const listRes = await livePaseo.agents.list();
+          liveAgentsLoaded = true;
           const fg = listRes.entries
             .map((e) => e.agent)
             .filter(
               (a) =>
                 !a.archivedAt &&
-                a.labels?.["lark-inbox/assistant"] !== "true" &&
-                !a.labels?.["lark-inbox/chat-id"] &&
-                a.status !== "closed",
+                a.status !== "closed" &&
+                (a.labels?.["lark-inbox/assistant"] !== "true" ||
+                  a.labels?.["lark-inbox/promoted"] === "true"),
             )
             .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
           for (const a of fg) {
-            foregroundAgents.push({
+            const updatedAtStr = String(a.updatedAt || "");
+            const updatedAtMs = Date.parse(updatedAtStr) || 0;
+            const entry = {
               id: a.id,
               title: a.title || a.id.slice(0, 8),
               cwd: a.cwd || "",
-              updatedAt: String(a.updatedAt || ""),
+              updatedAt: updatedAtStr,
+              updatedAtMs,
               status: a.status,
-            });
-            if (candidates.length < 10 && !seenCandidateIds.has(a.id)) {
-              seenCandidateIds.add(a.id);
-              candidates.push({
-                agentId: a.id,
-                kind: "active_workspace",
-                title: a.title || a.id.slice(0, 8),
-                summary: `cwd=${a.cwd || "?"} (${a.status})`,
-              });
-            }
+              promotedFromChatId: a.labels?.["lark-inbox/promoted-from-chat"] || "",
+            };
+            foregroundAgents.push(entry);
+            foregroundAgentById.set(a.id, entry);
           }
         } catch {
-          // non-fatal: proceed with inquiry candidates only
+          // non-fatal: proceed with inquiry & affinity candidates only
         }
+      }
+
+      const isLiveCandidateAgent = (agentId: string): boolean => {
+        if (!isForegroundAffinityEligibleAgent(agentId)) return false;
+        if (liveAgentsLoaded && !foregroundAgentById.has(agentId)) return false;
+        return true;
+      };
+
+      // Build unified per-chat interaction map (persisted affinity + silent/active inquiries + draft backfill + promoted-from-chat)
+      const sameChatRecords = new Map<string, ChatSessionAffinityRecord>();
+      const sameChatInquiryStatus = new Map<string, "active" | "silent">();
+
+      for (const rec of sessionAffinity.listForChat(batch.chatId, { limit: 20 })) {
+        if (!isLiveCandidateAgent(rec.agentId)) continue;
+        sameChatRecords.set(rec.agentId, { ...rec, recentTopics: [...rec.recentTopics] });
+      }
+      const persistedAgentIds = new Set(sameChatRecords.keys());
+
+      for (const inq of allInquiries) {
+        if (inq.chatId !== batch.chatId) continue;
+        if (!isLiveCandidateAgent(inq.originAgentId)) continue;
+        const status: "active" | "silent" = foregroundInquiryIds.has(inq.id) ? "active" : "silent";
+        sameChatInquiryStatus.set(inq.originAgentId, status);
+        const topic = (inq.topicText || inq.questionText || "").trim().slice(0, 120);
+        const inqTs = Math.max(inq.createdAt, inq.repliedAt ?? 0);
+        const existing = sameChatRecords.get(inq.originAgentId);
+        if (existing) {
+          existing.lastInteractionAt = Math.max(existing.lastInteractionAt, inqTs);
+          if (topic && !existing.recentTopics.some((t) => t.startsWith(topic.slice(0, 24)))) {
+            existing.recentTopics = [topic, ...existing.recentTopics].slice(0, 3);
+          }
+        } else {
+          sameChatRecords.set(inq.originAgentId, {
+            chatId: batch.chatId,
+            chatName: batch.chatName || inq.chatName,
+            agentId: inq.originAgentId,
+            outboundCount: 1,
+            replyCount: inq.replyCount,
+            routedCount: 0,
+            promoted: false,
+            firstInteractionAt: inq.createdAt,
+            lastInteractionAt: inqTs,
+            lastSource: inq.repliedAt ? "inquiry_reply" : "outbound",
+            recentTopics: topic ? [topic] : [],
+          });
+        }
+      }
+
+      // Backfill historical outbound drafts (within 7 days) for sessions not yet tracked in sessionAffinity
+      const backfillCutoff = nowMs - DEFAULT_AFFINITY_RETENTION_MS;
+      for (const d of store.list()) {
+        if (d.chatId !== batch.chatId) continue;
+        const originId = d.originAgentId?.trim() || "";
+        if (!originId || persistedAgentIds.has(originId)) continue;
+        if (!isLiveCandidateAgent(originId)) continue;
+        const draftTs = d.updatedAt || d.createdAt || 0;
+        if (draftTs < backfillCutoff) continue;
+        const topic = (d.reasoning || d.draftText || "")
+          .replace(/———\s*AI代[答发]\s*[\u200B\u2060]*$/u, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 120);
+        const existing = sameChatRecords.get(originId);
+        if (existing) {
+          existing.outboundCount += 1;
+          existing.lastInteractionAt = Math.max(existing.lastInteractionAt, draftTs);
+          existing.firstInteractionAt = Math.min(existing.firstInteractionAt, draftTs);
+          if (topic && !existing.recentTopics.some((t) => t.startsWith(topic.slice(0, 24)))) {
+            existing.recentTopics = [...existing.recentTopics, topic].slice(0, 3);
+          }
+        } else {
+          sameChatRecords.set(originId, {
+            chatId: batch.chatId,
+            chatName: batch.chatName || d.chatName,
+            agentId: originId,
+            outboundCount: 1,
+            replyCount: 0,
+            routedCount: 0,
+            promoted: false,
+            firstInteractionAt: draftTs,
+            lastInteractionAt: draftTs,
+            lastSource: "outbound",
+            recentTopics: topic ? [topic] : [],
+          });
+        }
+      }
+
+      // Always include unbound promoted sessions originated from this exact chat (never cut off by Top 10)
+      for (const fg of foregroundAgents) {
+        if (fg.promotedFromChatId !== batch.chatId) continue;
+        const existing = sameChatRecords.get(fg.id);
+        if (existing) {
+          existing.promoted = true;
+          if (fg.updatedAtMs > 0) {
+            existing.lastInteractionAt = Math.max(existing.lastInteractionAt, fg.updatedAtMs);
+          }
+        } else {
+          const ts = fg.updatedAtMs || nowMs;
+          sameChatRecords.set(fg.id, {
+            chatId: batch.chatId,
+            chatName: batch.chatName || batch.chatId,
+            agentId: fg.id,
+            outboundCount: 0,
+            replyCount: 0,
+            routedCount: 0,
+            promoted: true,
+            firstInteractionAt: ts,
+            lastInteractionAt: ts,
+            lastSource: "promoted",
+            recentTopics: [],
+          });
+        }
+      }
+
+      const rankedAffinity = rankChatAffinityRecords([...sameChatRecords.values()], nowMs, 6);
+      const candidates: PreRouterCandidateSession[] = [];
+      const seenCandidateIds = new Set<string>();
+      const affinityAgentIds = new Set<string>();
+
+      for (const item of rankedAffinity) {
+        if (seenCandidateIds.has(item.agentId)) continue;
+        seenCandidateIds.add(item.agentId);
+        affinityAgentIds.add(item.agentId);
+        const fg = foregroundAgentById.get(item.agentId);
+        const inquiryStatus = sameChatInquiryStatus.get(item.agentId);
+        candidates.push({
+          agentId: item.agentId,
+          kind: inquiryStatus
+            ? "outbound_inquiry"
+            : item.promoted
+              ? "promoted_session"
+              : "recent_chat_session",
+          title: fg?.title || `近期互动会话 · ${item.chatName || item.chatId}`,
+          summary: fg ? `cwd=${fg.cwd || "?"} (${fg.status})` : item.recentTopics[0] || item.chatName,
+          sameChatAffinity: {
+            totalInteractions: item.totalInteractions,
+            outboundCount: item.outboundCount,
+            replyCount: item.replyCount,
+            routedCount: item.routedCount,
+            ageLabel: formatRelativeAgeZh(item.ageSec),
+            isMostRecent: item.isMostRecent,
+            isMostFrequent: item.isMostFrequent,
+            ...(item.promoted ? { promotedFromThisChat: true } : {}),
+            ...(inquiryStatus ? { inquiryStatus } : {}),
+            recentTopics: item.recentTopics,
+          },
+        });
+      }
+
+      // Cross-chat active outbound inquiries
+      for (const inq of allInquiries) {
+        if (inq.chatId === batch.chatId) continue;
+        if (!foregroundInquiryIds.has(inq.id)) continue;
+        if (seenCandidateIds.has(inq.originAgentId) || !isLiveCandidateAgent(inq.originAgentId)) continue;
+        seenCandidateIds.add(inq.originAgentId);
+        const fg = foregroundAgentById.get(inq.originAgentId);
+        candidates.push({
+          agentId: inq.originAgentId,
+          kind: "outbound_inquiry",
+          title: fg?.title || `主动提问回流 · ${inq.chatName || inq.chatId} (跨会话)`,
+          summary: `${inq.topicText || inq.questionText}${fg?.cwd ? ` | cwd=${fg.cwd}` : ""}`,
+        });
+      }
+
+      // Other recently active foreground Paseo sessions (up to 8)
+      let otherAdded = 0;
+      for (const a of foregroundAgents) {
+        if (otherAdded >= 8) break;
+        if (seenCandidateIds.has(a.id)) continue;
+        seenCandidateIds.add(a.id);
+        otherAdded += 1;
+        candidates.push({
+          agentId: a.id,
+          kind: "active_workspace",
+          title: a.title,
+          summary: `cwd=${a.cwd || "?"} (${a.status})`,
+        });
       }
 
       const routerInput: PreRouterInput = {
@@ -486,8 +715,14 @@ export default function contribute(server: PluginServerContext) {
             readSessionBrief: async ({ agentId }) => {
               const inq = allInquiries.find((i) => i.originAgentId === agentId);
               const fg = foregroundAgents.find((a) => a.id === agentId);
+              const aff = rankedAffinity.find((a) => a.agentId === agentId);
               const parts: string[] = [];
               if (fg) parts.push(`会话标题: ${fg.title} | cwd=${fg.cwd} | status=${fg.status}`);
+              if (aff) {
+                parts.push(
+                  `与当前飞书会话近期互动: 共 ${aff.totalInteractions} 次（发${aff.outboundCount}/收${aff.replyCount}/路由${aff.routedCount}），最近互动 ${formatRelativeAgeZh(aff.ageSec)}${aff.recentTopics.length > 0 ? `，话题=${aff.recentTopics.join(" ; ")}` : ""}`,
+                );
+              }
               if (inq) parts.push(`关联主动提问(${inq.chatName || inq.chatId}): ${inq.topicText || inq.questionText}`);
               if (livePaseo) {
                 try {
@@ -521,6 +756,8 @@ export default function contribute(server: PluginServerContext) {
         mode: curSettings.preRouterMode,
         isGroupFollowUp: Boolean(followUpReason),
         isOwnerActiveRecently: isOwnerActiveRecently(routerInput),
+        affinityAgentIds,
+        incomingHasMediaOrQuestion: hasIncomingMediaLinkOrQuestion(batch.messages),
       });
 
       appendRouterUsageRecord(paths.routerUsagePath, {
@@ -556,9 +793,20 @@ export default function contribute(server: PluginServerContext) {
         reason: decision.reason,
       };
     },
-    dispatchToSpecificAgent: async ({ agentId, prompt, isExternalIncoming, paths }) => {
+    dispatchToSpecificAgent: async ({ agentId, chatId, chatName, topic, prompt, isExternalIncoming, paths }) => {
       if (isExternalIncoming) externalTurnGuard.mark(agentId);
       const res = await chatRouter.sendToAgentById(agentId, prompt, paths);
+      if (res.ok && isForegroundAffinityEligibleAgent(agentId)) {
+        sessionAffinity.recordInteraction({
+          chatId,
+          chatName,
+          agentId,
+          source: "routed",
+          topic,
+        });
+      } else if (!res.ok && /not found|archived|unknown agent/i.test(res.output)) {
+        sessionAffinity.removeAgent(agentId);
+      }
       if (isExternalIncoming && !res.ok) externalTurnGuard.clear(agentId);
       return res;
     },
@@ -889,6 +1137,7 @@ export default function contribute(server: PluginServerContext) {
     void reconcileOwnerRepliedPendingDrafts(true);
     chatRouter.setMapPath(paths.chatAgentsPath);
     inquiryStore.setStorePath(paths.inquiriesPath);
+    sessionAffinity.setStorePath(paths.sessionAffinityPath);
     const acct = readLocalAccountInfo(paths, settings.region);
     if (settings.enabled && settings.autoManageListener) {
       listener.start(paths, settings.region, acct.authenticated);
@@ -940,6 +1189,16 @@ export default function contribute(server: PluginServerContext) {
     chatRouter,
     resolveProjectId: (wsId) => resolveProjectIdForWorkspace(wsId),
     isExternalIncomingTurn: (agentId) => externalTurnGuard.isActive(agentId),
+    onOutboundChatSent: ({ agentId, chatId, chatName, topic }) => {
+      if (!isForegroundAffinityEligibleAgent(agentId)) return;
+      sessionAffinity.recordInteraction({
+        chatId,
+        chatName,
+        agentId,
+        source: "outbound",
+        topic,
+      });
+    },
     onSelfCommandDone: async ({ groupKey, selfCommandMsgId }) => {
       const paths = resolvePaths(settings);
       if (selfCommandMsgId) {
@@ -998,6 +1257,7 @@ export default function contribute(server: PluginServerContext) {
 
   const removeArchiveAfterHook = server.addHook("agent.archive.after", async (event) => {
     markBoundAgentStale(event.agent.id, "agent.archive.after");
+    sessionAffinity.removeAgent(event.agent.id);
   });
 
   const removePermissionHook = server.addHook("agent.permission.before", async (event, context) => {
@@ -1833,9 +2093,18 @@ export default function contribute(server: PluginServerContext) {
       settings,
       paths,
     });
-    if (res.ok && res.agentId && input.bindChat) {
-      knownAssistantIds.add(res.agentId);
-      scheduleBroadcast();
+    if (res.ok && res.agentId) {
+      sessionAffinity.recordInteraction({
+        chatId: input.chatId,
+        chatName: input.chatName || recentDrafts[0]?.chatName || input.chatId,
+        agentId: res.agentId,
+        source: "promoted",
+        topic: res.title || input.chatName || "",
+      });
+      if (input.bindChat) {
+        knownAssistantIds.add(res.agentId);
+        scheduleBroadcast();
+      }
     }
     return res;
   });

@@ -251,6 +251,7 @@ interface PendingGroup {
   matchedInquiry: OutboundInquiry | null;
   selfCommand: PendingSelfCommand | null;
   isOwnerSelfTrigger: boolean;
+  affinityOnlyNonWhitelistedGroup?: boolean;
 }
 
 export interface RecentBatchContext {
@@ -453,7 +454,8 @@ ${escapeXml(inquiry.questionText)}
 ${msgXml}
 </feishu_inquiry_replies>
 
-请结合以上回复继续推进当前任务或向主人汇报结果；如仍需继续在飞书回复/追问对方，请调用 \`lark_ask_chat\`（${replyHint}）。如果该事项已沟通完毕：发收尾消息时请传 \`trackReply: false\`，或不需再发消息时调用 \`lark_untrack_chat\`（chatId="${inquiry.chatId}"）停止追踪，避免对方后续讨论其他话题时误回流到本会话。`;
+请结合以上回复继续推进当前任务或向主人汇报结果；如仍需继续在飞书回复/追问对方，请调用 \`lark_ask_chat\`（${replyHint}）。
+**注意不要过早取消追踪**：如果对方仅回复「好」「收到」「我去看看」「稍等」「我先测下」等表示待核对/待验收/稍后反馈的过渡消息，说明事情尚未闭环，请**保持追踪（不要调用 \`lark_untrack_chat\`）**；只有当事项已彻底验收完结、或对方明确结束该话题且不再需要回流时，才在收尾消息传 \`trackReply: false\` 或调用 \`lark_untrack_chat\`（chatId="${inquiry.chatId}"）停止追踪。`;
 }
 
 export function buildSelfCommandPrompt(
@@ -614,14 +616,21 @@ export function matchesMessageTriggerRules(
   isOwn: boolean,
   isSelfTrigger: boolean,
   isGroupFollowUp = false,
+  options: { isBoundAgentStale?: (agentId: string) => boolean } = {},
 ): boolean {
   if (isOwn) {
     return isSelfTrigger && settings.triggerSelfChatEnabled;
   }
 
+  const boundAgentId = settings.chatWorkspaces?.[msg.chatId]?.agentId?.trim() || "";
+  const hasActiveBoundAgent = Boolean(
+    boundAgentId && !options.isBoundAgentStale?.(boundAgentId),
+  );
+
   const modes = resolveChannelModes(settings);
   const channelAllowSenders = new Set(parseCsvList(settings.autoReplySenderIds));
   const matchesChannelAllowlist = (channel: "dm" | "group") => {
+    if (hasActiveBoundAgent) return true;
     const allowIds = new Set([
       ...getChannelAllowChatIds(settings, channel),
       ...parseCsvList(settings.includeChats),
@@ -764,11 +773,16 @@ export class LarkMessageBridge {
   }>;
   private dispatchToSpecificAgent?: (input: {
     agentId: string;
+    chatId: string;
+    chatName: string;
+    topic?: string;
     prompt: string;
     isExternalIncoming?: boolean;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
   }) => Promise<{ ok: boolean; output: string }>;
+  private isBoundAgentStale?: (agentId: string) => boolean;
+  private hasRecentChatAffinity?: (chatId: string) => boolean;
   private onCancelInflight?: (input: {
     chatId: string;
     anchor: string;
@@ -822,11 +836,16 @@ export class LarkMessageBridge {
     }>;
     dispatchToSpecificAgent?: (input: {
       agentId: string;
+      chatId: string;
+      chatName: string;
+      topic?: string;
       prompt: string;
       isExternalIncoming?: boolean;
       settings: LarkInboxSettings;
       paths: ResolvedPaths;
     }) => Promise<{ ok: boolean; output: string }>;
+    isBoundAgentStale?: (agentId: string) => boolean;
+    hasRecentChatAffinity?: (chatId: string) => boolean;
     onCancelInflight?: (input: {
       chatId: string;
       anchor: string;
@@ -855,6 +874,8 @@ export class LarkMessageBridge {
     this.checkOwnerResponded = options.checkOwnerResponded;
     this.preRoute = options.preRoute;
     this.dispatchToSpecificAgent = options.dispatchToSpecificAgent;
+    this.isBoundAgentStale = options.isBoundAgentStale;
+    this.hasRecentChatAffinity = options.hasRecentChatAffinity;
     this.onCancelInflight = options.onCancelInflight;
     this.shouldIgnoreReactionTrigger = options.shouldIgnoreReactionTrigger;
     this.dispatchToChat = options.dispatchToChat;
@@ -1069,7 +1090,35 @@ export class LarkMessageBridge {
     isSelfTrigger: boolean,
     isGroupFollowUp = false,
   ): boolean {
-    return matchesMessageTriggerRules(settings, msg, isOwn, isSelfTrigger, isGroupFollowUp);
+    return matchesMessageTriggerRules(settings, msg, isOwn, isSelfTrigger, isGroupFollowUp, {
+      isBoundAgentStale: this.isBoundAgentStale,
+    });
+  }
+
+  private matchesRecentAffinityGroupCandidate(
+    settings: LarkInboxSettings,
+    msg: RawLarkMessage,
+    isOwn: boolean,
+    isGroupFollowUp: boolean,
+  ): boolean {
+    if (isOwn) return false;
+    if (msg.chatType !== "group" && msg.chatType !== "topic_group") return false;
+    if (!this.hasRecentChatAffinity?.(msg.chatId)) return false;
+    const modes = resolveChannelModes(settings);
+    if (modes.group === "off") return false;
+    if (parseCsvList(settings.excludeChats).includes(msg.chatId)) return false;
+    const excludeSenders = parseCsvList(settings.excludeSenders);
+    if (
+      excludeSenders.includes(msg.senderId) ||
+      (msg.senderName && excludeSenders.includes(msg.senderName))
+    ) {
+      return false;
+    }
+    if (settings.ignoreAtAll && msg.atAll && !msg.atMeDirect) return false;
+    const effectiveAtMe =
+      (settings.ignoreAtAll ? msg.atMeDirect : msg.atMe) ||
+      (settings.triggerGroupFollowUp && isGroupFollowUp);
+    return Boolean(effectiveAtMe);
   }
 
   private isGroupDue(settings: LarkInboxSettings, group: PendingGroup, nowSec: number, force: boolean): boolean {
@@ -1244,17 +1293,25 @@ export class LarkMessageBridge {
           ? (this.matchInquiry?.(msg, Boolean(followUpReason)) ?? null)
           : null;
 
-        if (
+        const normalMatched = this.matchesTriggerRules(
+          settings,
+          msg,
+          isOwn,
+          isSelfChat || isSelfGroupAtMe,
+          Boolean(followUpReason),
+        );
+        const affinityOnlyNonWhitelistedGroup =
           !selfCommand &&
           !matchedInquiry &&
-          !this.matchesTriggerRules(
+          !normalMatched &&
+          this.matchesRecentAffinityGroupCandidate(
             settings,
             msg,
             isOwn,
-            isSelfChat || isSelfGroupAtMe,
             Boolean(followUpReason),
-          )
-        ) {
+          );
+
+        if (!selfCommand && !matchedInquiry && !normalMatched && !affinityOnlyNonWhitelistedGroup) {
           if (
             isOwn &&
             !agentSentIds.has(msg.msgId) &&
@@ -1354,6 +1411,9 @@ export class LarkMessageBridge {
           if (isSelfChat || isSelfGroupAtMe) {
             existing.isOwnerSelfTrigger = true;
           }
+          if (!affinityOnlyNonWhitelistedGroup) {
+            existing.affinityOnlyNonWhitelistedGroup = false;
+          }
         } else {
           this.pendingGroups.set(key, {
             key,
@@ -1366,6 +1426,7 @@ export class LarkMessageBridge {
             matchedInquiry,
             selfCommand,
             isOwnerSelfTrigger: isSelfChat || isSelfGroupAtMe,
+            ...(affinityOnlyNonWhitelistedGroup ? { affinityOnlyNonWhitelistedGroup: true } : {}),
           });
         }
       }
@@ -1670,6 +1731,14 @@ export class LarkMessageBridge {
         }
       }
 
+      if (group.affinityOnlyNonWhitelistedGroup && !routedTargetAgentId) {
+        this.pendingGroups.delete(group.key);
+        console.log(
+          `[lark-inbox] skipped default dispatch for non-whitelisted affinity group ${latest.chatName || latest.chatId} (no foreground session matched)`,
+        );
+        continue;
+      }
+
       const existingDraftId = this.findPendingDraftId(latest.chatId, latest.anchor);
       const processingDraftId = this.onDispatchStart?.(batchContext) ?? null;
 
@@ -1720,6 +1789,9 @@ export class LarkMessageBridge {
       if (routedTargetAgentId && this.dispatchToSpecificAgent) {
         const routedRes = await this.dispatchToSpecificAgent({
           agentId: routedTargetAgentId,
+          chatId: latest.chatId,
+          chatName: latest.chatName || latest.chatId,
+          topic: batchMessages.map((m) => m.content).join(" / ").slice(0, 120),
           prompt,
           isExternalIncoming,
           settings,

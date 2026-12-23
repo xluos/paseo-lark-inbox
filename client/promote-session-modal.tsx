@@ -67,7 +67,7 @@ export function PromoteSessionModal({
   const listProjects = useRpc(listProjectsRpc);
 
   const [title, setTitle] = useState("");
-  const [bindChat, setBindChat] = useState(false);
+  const [bindChat, setBindChat] = useState(true);
   const [selectedTarget, setSelectedTarget] = useState<PromoteTargetDir | null>(null);
   const [targetOverridden, setTargetOverridden] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -80,7 +80,7 @@ export function PromoteSessionModal({
   useEffect(() => {
     if (!open) return;
     setTitle(chatName ? `跟进 · ${chatName}` : "跟进任务");
-    setBindChat(false);
+    setBindChat(true);
     setSelectedTarget(bindingToTarget(currentBinding));
     setTargetOverridden(false);
     setPickerOpen(false);
@@ -489,24 +489,6 @@ export function PromoteSessionModal({
             <Text style={styles.label}>是否同时绑定该飞书会话</Text>
             <Pressable
               disabled={submitting}
-              onPress={() => setBindChat(false)}
-              style={[
-                styles.optionCard,
-                !bindChat && styles.optionCardActive,
-                submitting && { opacity: 0.6 },
-              ]}
-            >
-              <View style={styles.optionMain}>
-                <Text style={styles.optionTitle}>不绑定 · 仅开启前台独立任务（默认）</Text>
-                <Text style={styles.optionSub}>
-                  只把当前背景带到新前台会话中作为独立任务推进，原飞书群/私聊仍保持默认路由。
-                </Text>
-              </View>
-              {!bindChat ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
-            </Pressable>
-
-            <Pressable
-              disabled={submitting}
               onPress={() => setBindChat(true)}
               style={[
                 styles.optionCard,
@@ -515,13 +497,31 @@ export function PromoteSessionModal({
               ]}
             >
               <View style={styles.optionMain}>
-                <Text style={styles.optionTitle}>同时绑定该飞书会话</Text>
+                <Text style={styles.optionTitle}>同时绑定该飞书会话（默认）</Text>
                 <Text style={styles.optionSub}>
-                  后续「{chatName || "该会话"}」的新消息直接进入此前台会话（不受闲置自动轮换影响），旧后台会话自动归档
+                  后续「{chatName || "该会话"}」的新消息直接进入此前台会话（不受闲置自动轮换影响，即使群未加白名单也会自动接管），旧后台会话自动归档
                   {targetOverridden ? "，并更新该会话绑定目录" : ""}。
                 </Text>
               </View>
               {bindChat ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+            </Pressable>
+
+            <Pressable
+              disabled={submitting}
+              onPress={() => setBindChat(false)}
+              style={[
+                styles.optionCard,
+                !bindChat && styles.optionCardActive,
+                submitting && { opacity: 0.6 },
+              ]}
+            >
+              <View style={styles.optionMain}>
+                <Text style={styles.optionTitle}>不绑定 · 仅开启前台独立任务</Text>
+                <Text style={styles.optionSub}>
+                  只把当前背景带到新前台会话中作为独立任务推进，原飞书群/私聊仍保持默认路由（前置路由仍会将其纳入高优候选）。
+                </Text>
+              </View>
+              {!bindChat ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
             </Pressable>
           </View>
 
