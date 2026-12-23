@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,9 +13,17 @@ import {
 import {
   buildPreRouterMessages,
   hasIncomingMediaLinkOrQuestion,
+  parsePreRouterJson,
   shouldApplyPreRouterDecision,
   type PreRouterInput,
 } from "../pre-router";
+import {
+  buildProjectContextSummaries,
+  countKeywordMatches,
+  extractLocalProjectSummary,
+  parseExplicitSelfCommandTarget,
+  resolveExplicitTargetMatch,
+} from "../project-context";
 import {
   ChatSessionAffinityStore,
   formatRelativeAgeZh,
@@ -442,5 +450,141 @@ describe("session-chat affinity store and multi-session routing", () => {
 
     // Re-merging after sync produces changed=false so user removal later won't re-add
     assert.equal(mergeAutoAllowedGroupChatIds(effective, ["g_new_ai"]).changed, false);
+  });
+
+  it("parses #target explicit /ai selectors, builds project business context, tokenizes search, and enforces route_only guards", () => {
+    const projDir = createTempDir("paseo-proj-ctx-");
+    writeFileSync(
+      path.join(projDir, "meta.json"),
+      JSON.stringify({
+        summary: "IP 内容激励前后端样式走查",
+        repos: [{ name: "baike_community" }, { name: "ip_hybrid" }],
+      }),
+      "utf8",
+    );
+
+    // #target parsing (must ignore pure numeric issue IDs)
+    assert.deepEqual(parseExplicitSelfCommandTarget("#xagent 帮我看下这个报错"), {
+      targetQuery: "xagent",
+      cleanedInstruction: "帮我看下这个报错",
+    });
+    assert.equal(parseExplicitSelfCommandTarget("#7414717173 这个缺陷修好了吗"), null);
+
+    // Active session ranking prefers most recently active session (ordered first in foregroundAgents)
+    const matched = resolveExplicitTargetMatch(
+      "激励",
+      [
+        { id: "fg_active_now", title: "IP激励：样式走查", cwd: projDir },
+        { id: "fg_stale_2d", title: "跟进 · IP激励老会话", cwd: projDir },
+      ],
+      [{ name: "ip-incentive-style-fix", cwd: projDir }],
+    );
+    assert.deepEqual(matched, {
+      kind: "agent",
+      agentId: "fg_active_now",
+      label: "IP激励：样式走查",
+    });
+
+    // Multi-word tokenized search
+    assert.ok(countKeywordMatches("设计稿走查 ip-incentive-style-fix 去了解", "世界书 返回 去了解") > 0);
+    assert.equal(countKeywordMatches("设计稿走查", "毫不相干 另一件事"), 0);
+
+    // Local project summary + aggregated project business context
+    assert.match(extractLocalProjectSummary(projDir), /IP 内容激励前后端样式走查/);
+    const nowMs = 1_700_000_000_000;
+    const projectCands = buildProjectContextSummaries({
+      projects: [{ name: "ip-incentive-style-fix", cwd: projDir }],
+      defaultWorkspaceCwd: "/home/xushuaiwu/workhub",
+      chatWorkspaces: {
+        g_inc: {
+          projectId: "",
+          workspaceId: "",
+          agentId: "",
+          cwd: projDir,
+          label: "ip-incentive-style-fix",
+        },
+      },
+      resolveChatName: () => "【IP生态平台】IP内容激励需求同步群",
+      foregroundAgents: [
+        { id: "fg_active_now", title: "设计稿走查", cwd: projDir, updatedAtMs: nowMs - 120_000 },
+      ],
+      agentContactsMap: new Map([["fg_active_now", ["李丹"]]]),
+      formatAge: formatRelativeAgeZh,
+      nowMs,
+    });
+    assert.equal(projectCands.length, 1);
+    assert.deepEqual(projectCands[0].boundChats, ["【IP生态平台】IP内容激励需求同步群"]);
+    assert.deepEqual(projectCands[0].recentContacts, ["李丹"]);
+    assert.equal(projectCands[0].lastActiveAgeLabel, "2分钟前");
+
+    // route_only prompt renders activity age, last user message, contacts, and project list
+    const routeOnlyInput: PreRouterInput = {
+      mode: "route_only",
+      chatId: "dm_enqi",
+      chatName: "郝恩琦",
+      chatType: "p2p",
+      anchor: "",
+      followUpReason: null,
+      incomingMessages: [
+        {
+          msgId: "m1",
+          senderId: "owner",
+          senderName: "徐帅武",
+          content: "/ai 改下返回逻辑",
+          timestamp: 1700000000,
+          atMe: false,
+        },
+      ],
+      recentTimeline: [],
+      inflightDraft: null,
+      candidates: [
+        {
+          agentId: "fg_active_now",
+          kind: "active_workspace",
+          title: "设计稿走查",
+          summary: `cwd=${projDir} (idle)`,
+          lastActiveAgeLabel: "2分钟前",
+          lastUserMessage: "看下我跟恩奇的会话 把那个问题改一下",
+          recentFeishuContacts: ["李丹"],
+        },
+      ],
+      projectCandidates: projectCands,
+    };
+    const [sys, user] = buildPreRouterMessages(routeOnlyInput, true);
+    assert.match(sys.content, /绝不允许忽略或取消/);
+    assert.match(sys.content, /会话活跃度/);
+    assert.match(user.content, /会话活跃=2分钟前/);
+    assert.match(user.content, /最近用户指令=看下我跟恩奇的会话/);
+    assert.match(user.content, /关联飞书=李丹/);
+    assert.match(user.content, /可选 Paseo 项目目录列表/);
+    assert.match(user.content, /绑定群=【IP生态平台】IP内容激励需求同步群/);
+
+    // route_only clamps ignore -> route_default and validates targetCwd
+    const validIds = new Set(["fg_active_now"]);
+    const validCwds = new Set([projDir]);
+    const clampedIgnore = parsePreRouterJson(
+      '{"action":"ignore","targetAgentId":null,"targetCwd":null,"confidence":"high","reason":"no"}',
+      validIds,
+      { validProjectCwds: validCwds, routeOnly: true },
+    );
+    assert.equal(clampedIgnore.action, "route_default");
+
+    const projHit = parsePreRouterJson(
+      JSON.stringify({
+        action: "route_to_project",
+        targetAgentId: null,
+        targetCwd: projDir,
+        confidence: "medium",
+        reason: "命中激励项目",
+      }),
+      validIds,
+      { validProjectCwds: validCwds, routeOnly: true },
+    );
+    assert.equal(projHit.action, "route_to_project");
+    assert.equal(projHit.targetCwd, projDir);
+    assert.equal(
+      shouldApplyPreRouterDecision(projHit, { mode: "active", isGroupFollowUp: false, routeOnly: true }),
+      true,
+    );
   });
 });

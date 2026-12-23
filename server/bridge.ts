@@ -741,6 +741,7 @@ export class LarkMessageBridge {
     chatId: string;
     chatName: string;
     prompt: string;
+    overrideCwd?: string;
     isExternalIncoming?: boolean;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
@@ -764,11 +765,15 @@ export class LarkMessageBridge {
     batch: RecentBatchContext;
     followUpReason: GroupFollowUpReason | null;
     matchedInquiry: OutboundInquiry | null;
+    isSelfCommand?: boolean;
+    selfCommandInstruction?: string;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
   }) => Promise<{
-    action: "ignore" | "cancel_inflight_and_ignore" | "route_default" | "route_to_agent";
+    action: "ignore" | "cancel_inflight_and_ignore" | "route_default" | "route_to_agent" | "route_to_project";
     targetAgentId?: string | null;
+    targetCwd?: string | null;
+    cleanedSelfCommandInstruction?: string;
     reason?: string;
   }>;
   private dispatchToSpecificAgent?: (input: {
@@ -827,11 +832,15 @@ export class LarkMessageBridge {
       batch: RecentBatchContext;
       followUpReason: GroupFollowUpReason | null;
       matchedInquiry: OutboundInquiry | null;
+      isSelfCommand?: boolean;
+      selfCommandInstruction?: string;
       settings: LarkInboxSettings;
       paths: ResolvedPaths;
     }) => Promise<{
-      action: "ignore" | "cancel_inflight_and_ignore" | "route_default" | "route_to_agent";
+      action: "ignore" | "cancel_inflight_and_ignore" | "route_default" | "route_to_agent" | "route_to_project";
       targetAgentId?: string | null;
+      targetCwd?: string | null;
+      cleanedSelfCommandInstruction?: string;
       reason?: string;
     }>;
     dispatchToSpecificAgent?: (input: {
@@ -857,6 +866,7 @@ export class LarkMessageBridge {
       chatId: string;
       chatName: string;
       prompt: string;
+      overrideCwd?: string;
       isExternalIncoming?: boolean;
       settings: LarkInboxSettings;
       paths: ResolvedPaths;
@@ -1662,27 +1672,35 @@ export class LarkMessageBridge {
         }
       }
 
-      // Pre-router triage & routing (skipped for deterministic owner triggers: /ai, self-chat, self-@me)
+      // Pre-router triage & routing:
+      // - Normal incoming messages: full triage + routing (can ignore / cancel / route_to_agent / route_to_project / route_default)
+      // - Owner /ai & reaction triggers (group.selfCommand): route-only mode (NEVER ignore or cancel; selects best foreground session or project cwd)
       let routedTargetAgentId: string | null = null;
+      let routedTargetCwd: string | null = null;
       let preRouterRan = false;
-      if (!group.selfCommand && !group.isOwnerSelfTrigger && this.preRoute) {
+      if (!group.isOwnerSelfTrigger && this.preRoute) {
         preRouterRan = true;
         try {
           const pre = await this.preRoute({
             batch: batchContext,
             followUpReason: group.followUpReason,
             matchedInquiry: group.matchedInquiry,
+            isSelfCommand: Boolean(group.selfCommand),
+            selfCommandInstruction: group.selfCommand?.instruction,
             settings,
             paths,
           });
-          if (pre.action === "ignore") {
+          if (group.selfCommand && typeof pre.cleanedSelfCommandInstruction === "string") {
+            group.selfCommand.instruction = pre.cleanedSelfCommandInstruction;
+          }
+          if (!group.selfCommand && pre.action === "ignore") {
             this.pendingGroups.delete(group.key);
             console.log(
               `[lark-inbox] pre-router ignored ${group.msgs.length} msg(s) in ${latest.chatName || latest.chatId}: ${pre.reason || ""}`,
             );
             continue;
           }
-          if (pre.action === "cancel_inflight_and_ignore") {
+          if (!group.selfCommand && pre.action === "cancel_inflight_and_ignore") {
             await this.onCancelInflight?.({
               chatId: latest.chatId,
               anchor: latest.anchor,
@@ -1697,6 +1715,8 @@ export class LarkMessageBridge {
           }
           if (pre.action === "route_to_agent" && pre.targetAgentId) {
             routedTargetAgentId = pre.targetAgentId;
+          } else if (pre.action === "route_to_project" && pre.targetCwd) {
+            routedTargetCwd = pre.targetCwd;
           }
         } catch (err) {
           console.warn(
@@ -1817,6 +1837,7 @@ export class LarkMessageBridge {
         chatId: latest.chatId,
         chatName: latest.chatName || latest.chatId,
         prompt,
+        ...(routedTargetCwd ? { overrideCwd: routedTargetCwd } : {}),
         isExternalIncoming,
         settings,
         paths,

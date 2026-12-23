@@ -296,6 +296,18 @@ export class ChatSessionAffinityStore {
     return rankChatAffinityRecords(matching, nowMs, options.limit ?? 6);
   }
 
+  listRecent(maxAgeMs?: number): ChatSessionAffinityRecord[] {
+    this.pruneExpired();
+    const cutoff = this.now() - (maxAgeMs ?? this.retentionMs);
+    const out: ChatSessionAffinityRecord[] = [];
+    for (const rec of this.records.values()) {
+      if (rec.lastInteractionAt >= cutoff) {
+        out.push(rec);
+      }
+    }
+    return out.sort((a, b) => b.lastInteractionAt - a.lastInteractionAt);
+  }
+
   hasRecentAffinity(
     chatId: string,
     options: { maxAgeMs?: number; excludeAgentIds?: ReadonlySet<string> } = {},

@@ -1,12 +1,14 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import type { ChatType, IncomingMessage, LarkInboxSettings } from "../shared/contracts";
+import type { PreRouterProjectCandidate } from "./project-context";
 
 export type PreRouterAction =
   | "ignore"
   | "cancel_inflight_and_ignore"
   | "route_default"
-  | "route_to_agent";
+  | "route_to_agent"
+  | "route_to_project";
 
 export type PreRouterConfidence = "high" | "medium" | "low";
 
@@ -20,6 +22,10 @@ export interface PreRouterCandidateSession {
     | "promoted_session";
   title: string;
   summary: string;
+  lastActiveAgeLabel?: string;
+  lastUserMessage?: string;
+  recentFeishuContacts?: string[];
+  recentFeishuTopics?: string[];
   sameChatAffinity?: {
     totalInteractions: number;
     outboundCount: number;
@@ -50,6 +56,7 @@ export interface PreRouterQuotedMessage {
 }
 
 export interface PreRouterInput {
+  mode?: "triage" | "route_only";
   chatId: string;
   chatName: string;
   chatType: ChatType;
@@ -66,6 +73,7 @@ export interface PreRouterInput {
     summary: string;
   } | null;
   candidates: PreRouterCandidateSession[];
+  projectCandidates?: PreRouterProjectCandidate[];
 }
 
 export interface PreRouterToolHandlers {
@@ -85,6 +93,7 @@ export interface PreRouterDecision {
   ok: boolean;
   action: PreRouterAction;
   targetAgentId: string | null;
+  targetCwd?: string | null;
   confidence: PreRouterConfidence;
   reason: string;
   usage: PreRouterUsage;
@@ -102,6 +111,7 @@ export interface PreRouterUsageRecord {
   action: PreRouterAction;
   confidence: PreRouterConfidence;
   targetAgentId: string | null;
+  targetCwd?: string | null;
   applied: boolean;
   reason: string;
   inputTokens: number;
@@ -422,11 +432,26 @@ export function buildPreRouterMessages(
   input: PreRouterInput,
   hasTools = false,
 ): Array<{ role: "system" | "user"; content: string }> {
+  const isRouteOnly = input.mode === "route_only";
   const toolHint = hasTools
-    ? `\n- **按需使用只读工具**：如果已有信息已足够明确（例如明显寒暄或明确问答），请直接输出最终 JSON，不要多余调用工具；如果前文不全、提到“昨天说的/上面那个”或不确定该路由到哪个工作会话，可主动调用提供的只读工具补充证据（最多 1～2 次），再输出最终 JSON。`
+    ? `\n- **按需使用只读工具**：如果已有信息已足够明确，请直接输出最终 JSON，不要多余调用工具；如果前文不全或有多个候选会话疑似相关，可主动调用 \`read_session_brief\` / \`list_active_sessions\`（多关键词用空格分隔）核实（最多 1～2 次），再输出最终 JSON。`
     : "";
 
-  const system = `你是飞书消息前置路由与筛选器（Pre-Router）。你只负责快速判断：
+  const system = isRouteOnly
+    ? `你是飞书主人主动指令（/ai 或表情触发）的精准路由器。主人明确召唤了 AI 执行任务，**绝不允许忽略或取消**，你只负责选择最合适的执行目标：
+1. \`route_to_agent\`：如果候选前台工作会话里有明确正在处理该需求/代码/页面、或其「最近用户指令 / 关联飞书沟通人 / 近期话题」与当前聊天上下文（含提到的同事名、文档或功能点）高度对应的会话，**优先选该前台会话**（\`targetAgentId\` 必须严格取自候选列表或工具返回）。
+2. \`route_to_project\`：如果没有现成匹配的前台会话，但明确属于「可选 Paseo 项目目录」中的某个具体项目，选对应项目目录（\`targetCwd\` 必须严格取自项目列表）。
+3. \`route_default\`：如果不确定、跨多个无关项目或属于纯通用问答，回落默认路由。
+
+重要防误判原则：
+- **先核对具体业务线索与活跃度，不要只看单个词望文生义**：务必综合比对每个候选会话的「会话活跃度（几分钟/几小时前 vs 几天前）」「最近用户指令」「关联飞书沟通人」「近期话题」以及每个项目的「活跃度」「绑定群」「活跃会话」。
+  - 如果同一项目或同一联系人下存在多个候选会话（例如一个标题带对方人名但已 1～2 天未活跃的老会话，和同项目下刚刚几分钟/几小时前还在改代码的活跃会话），**优先选择更活跃、正在推进当前任务的会话**，不要被已冷掉的老会话标题关键词带偏。
+  - 如果聊天里提到具体同事（如“李丹跟我说了”）或页面细节，某个近期高活跃前台会话的「最近用户指令」或「关联飞书」正好对上，应优先路由到该会话，**不要因为顺带提到某个通用产品词（如“世界书”）就盲目跳去一个标着「最近活跃=无活跃会话」的冷门项目新建会话**。
+- 拿不准时，优先调用 \`read_session_brief\` 查看最可疑的 1～2 个前台会话再做决定。${toolHint}
+
+当你得出最终结论时，必须只输出一个合法 JSON 对象，不要包含 Markdown 代码块或任何多余文字，格式如下：
+{"action":"route_to_agent|route_to_project|route_default","targetAgentId":null,"targetCwd":null,"confidence":"high|medium|low","reason":"不超过30字的中文理由"}`
+    : `你是飞书消息前置路由与筛选器（Pre-Router）。你只负责快速判断：
 1. 这批新消息是否需要唤醒昂贵的主 AI 助手来查资料/起草回复；
 2. 如果当前已有后台助手正在处理（inflight），新消息是否表明**该诉求已彻底不需要回复**（仅限对方撤回/说「没事了/已解决/不用看啦」、主人已在最新消息之后亲自回复、或群里他人已完整答完），从而取消正在跑的后台助手；
 3. 如果需要回复，应该交给默认飞书助手（route_default），还是准确路由到候选列表中的某个特定前台工作会话（route_to_agent）。
@@ -439,8 +464,8 @@ export function buildPreRouterMessages(
 - **对方答复主人提问**：如果「最近上下文」显示是主人刚才主动向对方提问，而本次新消息只是对方给出的答复或确认，且没有反向向主人提问或指派新待办，**同时也不需要回流给某个前台工作会话继续推进**，才选 \`ignore\` 且 \`confidence: "high"\`。注意：如果该回复明显对应「与当前会话近期互动过的前台工作会话」正在等待的结论/验收反馈/排查结果，应选 \`route_to_agent\` 回流给该会话，不要直接忽略！
 - **纯收尾与群内无关消息**：纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”“高效”“是这样的”）、纯表情/点赞、群里别人在互聊与主人无关、或群里其他人已经完整解答完毕时，选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
 - **多会话精准路由（\`route_to_agent\`）**：
-  - 重点参考「与当前飞书会话近期互动过的前台工作会话」（标有【最近一次互动】、【近期互动最多】、互动次数、追踪状态及近期沟通话题）。
-  - 同一联系人/群可能与主人多个不同前台会话沟通过不同事项：请结合本次消息内容、最近上下文与各候选会话的标题/近期话题综合判断（若有 2 个以上会话疑似相关或拿不准，优先调用 \`read_session_brief\` 核实），命中具体正在推进的任务时选 \`route_to_agent\`，且 \`targetAgentId\` 必须严格取自候选列表（或工具返回）的 \`agentId\`。
+  - 重点参考「与当前飞书会话近期互动过的前台工作会话」（标有【最近一次互动】、【近期互动最多】、互动次数、追踪状态及近期沟通话题）以及「其他活跃前台工作会话索引」中的「会话活跃度」「最近用户指令」「关联飞书」线索；同一项目/同一联系人有多个会话时，**优先近期高活跃会话**（刚活跃几分钟/几小时的远优先于 1～2 天未动的老会话）。
+  - 同一联系人/群可能与主人多个不同前台会话沟通过不同事项：请结合本次消息内容、最近上下文与各候选会话的标题/近期话题/最近用户指令综合判断（若有 2 个以上会话疑似相关或拿不准，优先调用 \`read_session_brief\` 核实），命中具体正在推进的任务时选 \`route_to_agent\`，且 \`targetAgentId\` 必须严格取自候选列表（或工具返回）的 \`agentId\`。
   - 若消息明显属于一个全新且与所有前台工作会话无关的话题，再选 \`route_default\`。
 - 若不确定，返回 \`route_default\` 且 \`confidence: "low"\` 或 \`"medium"\`。${toolHint}
 
@@ -519,21 +544,68 @@ export function buildPreRouterMessages(
           aff.recentTopics && aff.recentTopics.length > 0
             ? ` | 近期话题=${truncateText(aff.recentTopics.join(" ; "), 180)}`
             : "";
+        const activePart = c.lastActiveAgeLabel ? ` | 会话活跃=${c.lastActiveAgeLabel}` : "";
+        const lastPromptPart = c.lastUserMessage?.trim()
+          ? ` | 最近用户指令=${truncateText(c.lastUserMessage, 90)}`
+          : "";
         lines.push(
-          `- ${tagText}agentId=${c.agentId} | 最近互动=${aff.ageLabel} | 近期互动=${aff.totalInteractions}次(${counts}) | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 100)}${topicPart}`,
+          `- ${tagText}agentId=${c.agentId} | 最近互动=${aff.ageLabel}${activePart} | 近期互动=${aff.totalInteractions}次(${counts}) | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 100)}${lastPromptPart}${topicPart}`,
         );
       }
     }
 
     if (otherCandidates.length > 0) {
       lines.push(
-        "\n其他活跃前台工作会话索引（与当前会话暂无近期直接互动，仅当话题明确高度对应时才使用 route_to_agent，可调用 read_session_brief 核实）:",
+        "\n其他活跃前台工作会话索引（按活跃度排序；可结合活跃时间、标题、最近用户指令与关联飞书判断是否对应当前事项，拿不准可调用 read_session_brief 核实）:",
       );
       for (const c of otherCandidates.slice(0, 10)) {
+        const extras: string[] = [];
+        if (c.lastActiveAgeLabel) {
+          extras.push(`会话活跃=${c.lastActiveAgeLabel}`);
+        }
+        if (c.lastUserMessage?.trim()) {
+          extras.push(`最近用户指令=${truncateText(c.lastUserMessage, 90)}`);
+        }
+        if (c.recentFeishuContacts && c.recentFeishuContacts.length > 0) {
+          extras.push(`关联飞书=${truncateText(c.recentFeishuContacts.join(", "), 60)}`);
+        }
+        if (c.recentFeishuTopics && c.recentFeishuTopics.length > 0) {
+          extras.push(`近期话题=${truncateText(c.recentFeishuTopics.join(" ; "), 110)}`);
+        }
+        const extraStr = extras.length > 0 ? ` | ${extras.join(" | ")}` : "";
         lines.push(
-          `- agentId=${c.agentId} | kind=${c.kind} | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 120)}`,
+          `- agentId=${c.agentId} | kind=${c.kind} | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 100)}${extraStr}`,
         );
       }
+    }
+  }
+
+  if (input.projectCandidates && input.projectCandidates.length > 0) {
+    lines.push(
+      "\n可选 Paseo 项目目录列表（当没有现成匹配的前台会话、但明确属于某个项目时可用 route_to_project）:",
+    );
+    for (const p of input.projectCandidates.slice(0, 14)) {
+      const meta: string[] = [];
+      if (p.lastActiveAgeLabel) {
+        meta.push(`最近活跃=${p.lastActiveAgeLabel}`);
+      } else if (p.activeSessionTitles.length === 0) {
+        meta.push("最近活跃=无活跃会话");
+      }
+      if (p.boundChats.length > 0) {
+        meta.push(`绑定群=${truncateText(p.boundChats.join(", "), 80)}`);
+      }
+      if (p.activeSessionTitles.length > 0) {
+        meta.push(`活跃会话=${truncateText(p.activeSessionTitles.join(" / "), 90)}`);
+      }
+      if (p.recentContacts.length > 0) {
+        meta.push(`近期联系=${truncateText(p.recentContacts.join(", "), 60)}`);
+      }
+      if (p.localSummary) {
+        meta.push(`简介=${truncateText(p.localSummary, 90)}`);
+      }
+      lines.push(
+        `- project=${truncateText(p.name, 45)} | cwd=${p.cwd}${meta.length > 0 ? ` | ${meta.join(" | ")}` : ""}`,
+      );
     }
   }
 
@@ -546,16 +618,25 @@ export function buildPreRouterMessages(
 export function parsePreRouterJson(
   rawText: string,
   validCandidateIds: ReadonlySet<string>,
+  options: { validProjectCwds?: ReadonlySet<string>; routeOnly?: boolean } = {},
 ): {
   ok: boolean;
   action: PreRouterAction;
   targetAgentId: string | null;
+  targetCwd: string | null;
   confidence: PreRouterConfidence;
   reason: string;
 } {
   const cleaned = (rawText || "").trim();
   if (!cleaned) {
-    return { ok: false, action: "route_default", targetAgentId: null, confidence: "low", reason: "empty response" };
+    return {
+      ok: false,
+      action: "route_default",
+      targetAgentId: null,
+      targetCwd: null,
+      confidence: "low",
+      reason: "empty response",
+    };
   }
 
   let jsonStr = cleaned;
@@ -574,7 +655,14 @@ export function parsePreRouterJson(
   try {
     parsed = JSON.parse(jsonStr) as Record<string, unknown>;
   } catch {
-    return { ok: false, action: "route_default", targetAgentId: null, confidence: "low", reason: "invalid json" };
+    return {
+      ok: false,
+      action: "route_default",
+      targetAgentId: null,
+      targetCwd: null,
+      confidence: "low",
+      reason: "invalid json",
+    };
   }
 
   const rawAction = typeof parsed.action === "string" ? parsed.action.trim() : "";
@@ -583,10 +671,15 @@ export function parsePreRouterJson(
     "cancel_inflight_and_ignore",
     "route_default",
     "route_to_agent",
+    "route_to_project",
   ]);
   let action: PreRouterAction = validActions.has(rawAction as PreRouterAction)
     ? (rawAction as PreRouterAction)
     : "route_default";
+
+  if (options.routeOnly && (action === "ignore" || action === "cancel_inflight_and_ignore")) {
+    action = "route_default";
+  }
 
   const rawConf = typeof parsed.confidence === "string" ? parsed.confidence.trim().toLowerCase() : "low";
   const confidence: PreRouterConfidence =
@@ -596,14 +689,26 @@ export function parsePreRouterJson(
     typeof parsed.targetAgentId === "string" && parsed.targetAgentId.trim()
       ? parsed.targetAgentId.trim()
       : null;
+  let targetCwd =
+    typeof parsed.targetCwd === "string" && parsed.targetCwd.trim()
+      ? parsed.targetCwd.trim().replace(/\/+$/, "") || "/"
+      : null;
 
   if (action === "route_to_agent") {
+    targetCwd = null;
     if (!targetAgentId || !validCandidateIds.has(targetAgentId)) {
       action = "route_default";
       targetAgentId = null;
     }
+  } else if (action === "route_to_project") {
+    targetAgentId = null;
+    if (!targetCwd || !options.validProjectCwds?.has(targetCwd)) {
+      action = "route_default";
+      targetCwd = null;
+    }
   } else {
     targetAgentId = null;
+    targetCwd = null;
   }
 
   const reason =
@@ -611,21 +716,31 @@ export function parsePreRouterJson(
       ? parsed.reason.trim().slice(0, 120)
       : "未提供理由";
 
-  return { ok: true, action, targetAgentId, confidence, reason };
+  return { ok: true, action, targetAgentId, targetCwd, confidence, reason };
 }
 
 export function shouldApplyPreRouterDecision(
-  decision: Pick<PreRouterDecision, "ok" | "action" | "confidence" | "targetAgentId">,
+  decision: Pick<PreRouterDecision, "ok" | "action" | "confidence" | "targetAgentId" | "targetCwd">,
   options: {
     mode: "shadow" | "active";
     isGroupFollowUp: boolean;
     isOwnerActiveRecently?: boolean;
     affinityAgentIds?: ReadonlySet<string>;
     incomingHasMediaOrQuestion?: boolean;
+    routeOnly?: boolean;
   },
 ): boolean {
   if (!decision.ok || options.mode !== "active") return false;
   if (decision.action === "route_default") return false;
+  if (options.routeOnly) {
+    if (decision.action === "route_to_agent") {
+      return Boolean(decision.targetAgentId) && (decision.confidence === "high" || decision.confidence === "medium");
+    }
+    if (decision.action === "route_to_project") {
+      return Boolean(decision.targetCwd) && (decision.confidence === "high" || decision.confidence === "medium");
+    }
+    return false;
+  }
   if (decision.action === "cancel_inflight_and_ignore") {
     return decision.confidence === "high";
   }
@@ -636,6 +751,9 @@ export function shouldApplyPreRouterDecision(
       decision.confidence === "medium" &&
       Boolean(options.affinityAgentIds?.has(decision.targetAgentId))
     );
+  }
+  if (decision.action === "route_to_project") {
+    return Boolean(decision.targetCwd) && decision.confidence === "high";
   }
   if (decision.action === "ignore") {
     return (
@@ -761,6 +879,10 @@ export async function runPreRouter(
   const fetchFn: FetchLike = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
 
   const validCandidateIds = new Set(input.candidates.map((c) => c.agentId));
+  const validProjectCwds = new Set(
+    (input.projectCandidates ?? []).map((p) => p.cwd.trim().replace(/\/+$/, "") || "/"),
+  );
+  const routeOnly = input.mode === "route_only";
   let toolDefs = buildAvailableToolDefinitions(options.toolHandlers);
   let useReasoningEffort = true;
   const messages: ChatMessage[] = buildPreRouterMessages(input, toolDefs.length > 0);
@@ -872,7 +994,10 @@ export async function runPreRouter(
       }
 
       const content = assistantMsg?.content ?? "";
-      const parsed = parsePreRouterJson(content, validCandidateIds);
+      const parsed = parsePreRouterJson(content, validCandidateIds, {
+        validProjectCwds,
+        routeOnly,
+      });
       return {
         ...parsed,
         usage: totalUsage,

@@ -448,6 +448,7 @@ export class ChatAgentRouter {
     prompt: string;
     settings: LarkInboxSettings;
     paths: ResolvedPaths;
+    overrideCwd?: string;
     isBoundAgentStale?: (agentId: string) => boolean;
     onStaleBoundAgent?: (chatId: string, agentId: string, reason: string) => void;
   }): Promise<{ ok: boolean; agentId: string | null; output: string }> {
@@ -457,6 +458,7 @@ export class ChatAgentRouter {
       prompt,
       settings,
       paths,
+      overrideCwd,
       isBoundAgentStale,
       onStaleBoundAgent,
     } = options;
@@ -479,10 +481,13 @@ export class ChatAgentRouter {
       );
     }
 
-    const desiredWorkspaceId = chatBinding?.workspaceId?.trim() || "";
-    const hasWorkspaceBinding = Boolean(desiredWorkspaceId || chatBinding?.cwd?.trim());
+    const trimmedOverrideCwd = overrideCwd?.trim() || "";
+    const desiredWorkspaceId = trimmedOverrideCwd ? "" : chatBinding?.workspaceId?.trim() || "";
+    const hasWorkspaceBinding = Boolean(
+      trimmedOverrideCwd || desiredWorkspaceId || chatBinding?.cwd?.trim(),
+    );
 
-    // Shared single-assistant mode (unless this chat has an explicit workspace/cwd binding)
+    // Shared single-assistant mode (unless this chat has an explicit workspace/cwd binding or override)
     if (settings.sessionMode === "shared" && !hasWorkspaceBinding) {
       if (!settings.targetAgentId) {
         return {
@@ -496,7 +501,8 @@ export class ChatAgentRouter {
     }
 
     // Per-chat independent session mode (supports per-chat workspace/cwd override!)
-    const rawDesiredCwd = chatBinding?.cwd?.trim() || settings.defaultWorkspaceCwd;
+    const rawDesiredCwd =
+      trimmedOverrideCwd || chatBinding?.cwd?.trim() || settings.defaultWorkspaceCwd;
     const cwdCheck = resolveValidCwd(rawDesiredCwd);
     if (!cwdCheck.ok) {
       return { ok: false, agentId: null, output: cwdCheck.error };

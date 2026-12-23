@@ -75,6 +75,13 @@ import {
   type PreRouterCandidateSession,
   type PreRouterInput,
 } from "./server/pre-router";
+import {
+  buildProjectContextSummaries,
+  countKeywordMatches,
+  parseExplicitSelfCommandTarget,
+  resolveExplicitTargetMatch,
+  type PreRouterProjectCandidate,
+} from "./server/project-context";
 import { SelfCommandReactionTracker } from "./server/self-command-reaction";
 import {
   ChatSessionAffinityStore,
@@ -125,7 +132,97 @@ export default function contribute(server: PluginServerContext) {
   const pendingAutoAllowGroupIds = new Set<string>();
   let autoAllowGroupsLoadedPath = "";
   const workspaceProjectCache = new Map<string, string>();
+  const agentLastUserMsgCache = new Map<
+    string,
+    { updatedAt: string; text: string; fetchedAt: number }
+  >();
+  const agentRecentReadChats = new Map<
+    string,
+    Array<{ chatId: string; chatName: string; at: number }>
+  >();
   const snapshotSubscribers = new Set<(snapshot: InboxSnapshot) => void>();
+
+  const fetchAgentLastUserMessage = async (
+    paseo: Parameters<typeof chatRouter.attachPaseo>[0],
+    agentId: string,
+    updatedAt: string,
+  ): Promise<string> => {
+    const cached = agentLastUserMsgCache.get(agentId);
+    const now = Date.now();
+    if (cached && cached.updatedAt === updatedAt && now - cached.fetchedAt < 30_000) {
+      return cached.text;
+    }
+    let text = "";
+    try {
+      const tl = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 120 });
+      const entries = tl.entries ?? [];
+      const snippets: string[] = [];
+      for (let i = entries.length - 1; i >= 0 && snippets.length < 3; i -= 1) {
+        const item = (entries[i] as { item?: { type?: string; text?: string } }).item;
+        if (item?.type !== "user_message") continue;
+        const cleaned = (item.text ?? "")
+          .replace(/<feishu_messages[\s\S]*?<\/feishu_messages>/gi, "[飞书来信]")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!cleaned) continue;
+        const snip = cleaned.slice(0, 60);
+        if (!snippets.some((s) => s === snip)) {
+          snippets.push(snip);
+        }
+      }
+      text = snippets.join(" / ").slice(0, 160);
+    } catch {
+      // non-fatal
+    }
+    agentLastUserMsgCache.set(agentId, { updatedAt, text, fetchedAt: now });
+    if (agentLastUserMsgCache.size > 80) {
+      const oldestKey = agentLastUserMsgCache.keys().next().value;
+      if (oldestKey) agentLastUserMsgCache.delete(oldestKey);
+    }
+    return text;
+  };
+
+  const listPaseoProjectsForRouter = async (
+    paseo: Parameters<typeof chatRouter.attachPaseo>[0] | null,
+  ): Promise<Array<{ id?: string; name: string; cwd: string }>> => {
+    if (!paseo) return [];
+    const out: Array<{ id?: string; name: string; cwd: string }> = [];
+    const seen = new Set<string>();
+    try {
+      const res = await paseo.projects.list();
+      for (const p of res.projects ?? []) {
+        const cwd = (p.projectRootPath || "").trim();
+        if (!cwd || seen.has(cwd)) continue;
+        seen.add(cwd);
+        out.push({
+          id: p.projectId,
+          name: (p.projectCustomName || p.projectDisplayName || cwd.split("/").filter(Boolean).pop() || cwd).trim(),
+          cwd,
+        });
+      }
+    } catch {
+      // fallback to workspaces below
+    }
+    if (out.length === 0) {
+      try {
+        const wsRes = await paseo.workspaces.list();
+        for (const w of wsRes.entries ?? []) {
+          if (w.internal || w.background || w.archivingAt) continue;
+          const cwd = (w.projectRootPath || w.workspaceDirectory || "").trim();
+          if (!cwd || seen.has(cwd)) continue;
+          seen.add(cwd);
+          out.push({
+            id: w.projectId || w.id,
+            name: (w.projectDisplayName || w.title || cwd.split("/").filter(Boolean).pop() || w.id).trim(),
+            cwd,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return out;
+  };
 
   const loadPendingAutoAllowGroups = (filePath: string) => {
     if (autoAllowGroupsLoadedPath === filePath) return;
@@ -382,12 +479,25 @@ export default function contribute(server: PluginServerContext) {
       }
       return res;
     },
-    preRoute: async ({ batch, followUpReason, settings: curSettings, paths }) => {
-      if (!curSettings.preRouterEnabled) {
+    preRoute: async ({
+      batch,
+      followUpReason,
+      isSelfCommand,
+      selfCommandInstruction,
+      settings: curSettings,
+      paths,
+    }) => {
+      const routeOnly = Boolean(isSelfCommand);
+      const explicitTarget =
+        routeOnly && selfCommandInstruction
+          ? parseExplicitSelfCommandTarget(selfCommandInstruction)
+          : null;
+
+      if (!curSettings.preRouterEnabled && !explicitTarget) {
         return { action: "route_default" };
       }
-      // Deterministic bypass: explicit bound foreground session for this chat (verify still alive when livePaseo is attached)
-      const boundAgentId = getActiveBoundAgentId(batch.chatId, curSettings);
+      // Deterministic bypass: explicit bound foreground session for this chat (unless owner explicitly passed #target in /ai)
+      const boundAgentId = !explicitTarget ? getActiveBoundAgentId(batch.chatId, curSettings) : "";
       if (boundAgentId) {
         const livePaseoCheck = chatRouter.getPaseo();
         if (!livePaseoCheck) {
@@ -638,10 +748,165 @@ export default function contribute(server: PluginServerContext) {
         }
       }
 
+      // Also surface foreground sessions that recently called lark_read_messages on THIS chat
+      // (in-memory 24h signal — enriches same-chat affinity without bypassing group allowlists).
+      const readCutoff = nowMs - 24 * 60 * 60 * 1000;
+      for (const [aid, reads] of agentRecentReadChats.entries()) {
+        if (!isLiveCandidateAgent(aid)) continue;
+        const matchRead = reads.find((r) => r.chatId === batch.chatId && r.at >= readCutoff);
+        if (!matchRead) continue;
+        const existing = sameChatRecords.get(aid);
+        const readTopic = `读取过 ${matchRead.chatName || batch.chatName || batch.chatId} 聊天记录`;
+        if (existing) {
+          existing.lastInteractionAt = Math.max(existing.lastInteractionAt, matchRead.at);
+          if (!existing.recentTopics.some((t) => t.startsWith("读取过"))) {
+            existing.recentTopics = [readTopic, ...existing.recentTopics].slice(0, 3);
+          }
+        } else {
+          sameChatRecords.set(aid, {
+            chatId: batch.chatId,
+            chatName: batch.chatName || matchRead.chatName || batch.chatId,
+            agentId: aid,
+            outboundCount: 0,
+            replyCount: 0,
+            routedCount: 1,
+            promoted: false,
+            firstInteractionAt: matchRead.at,
+            lastInteractionAt: matchRead.at,
+            lastSource: "routed",
+            recentTopics: [readTopic],
+          });
+        }
+      }
+
       const rankedAffinity = rankChatAffinityRecords([...sameChatRecords.values()], nowMs, 6);
+
+      // Build global per-agent Feishu contacts & recent topics map (7d window) so ANY foreground
+      // candidate exposes which Feishu colleagues/groups it has been working with.
+      const agentFeishuContactsMap = new Map<string, string[]>();
+      const agentFeishuTopicsMap = new Map<string, string[]>();
+      const pushAgentFeishu = (agentId: string, contactName: string, topic: string) => {
+        if (!agentId || !isLiveCandidateAgent(agentId)) return;
+        const cname = contactName.trim();
+        if (cname) {
+          const list = agentFeishuContactsMap.get(agentId) ?? [];
+          if (!list.includes(cname) && list.length < 4) {
+            list.push(cname);
+            agentFeishuContactsMap.set(agentId, list);
+          }
+        }
+        const cleanedTopic = topic
+          .replace(/———\s*AI代[答发]\s*[\u200B\u2060]*$/u, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 90);
+        if (cleanedTopic) {
+          const tlist = agentFeishuTopicsMap.get(agentId) ?? [];
+          if (!tlist.some((t) => t.startsWith(cleanedTopic.slice(0, 20))) && tlist.length < 2) {
+            tlist.push(cleanedTopic);
+            agentFeishuTopicsMap.set(agentId, tlist);
+          }
+        }
+      };
+      for (const rec of sessionAffinity.listRecent(DEFAULT_AFFINITY_RETENTION_MS)) {
+        pushAgentFeishu(rec.agentId, rec.chatName || rec.chatId, rec.recentTopics[0] ?? "");
+      }
+      for (const [aid, reads] of agentRecentReadChats.entries()) {
+        const fresh = reads.filter((r) => r.at >= readCutoff);
+        if (fresh.length === 0) {
+          agentRecentReadChats.delete(aid);
+          continue;
+        }
+        if (fresh.length !== reads.length) agentRecentReadChats.set(aid, fresh);
+        for (const r of fresh) {
+          pushAgentFeishu(aid, r.chatName || r.chatId, "");
+        }
+      }
+      for (const inq of allInquiries) {
+        pushAgentFeishu(inq.originAgentId, inq.chatName || inq.chatId, inq.topicText || inq.questionText);
+      }
+      for (const d of store.list()) {
+        const oid = d.originAgentId?.trim() || "";
+        if (!oid || (d.updatedAt || d.createdAt || 0) < backfillCutoff) continue;
+        pushAgentFeishu(oid, d.chatName || d.chatId, d.reasoning || d.draftText || "");
+      }
+
+      // Load Paseo projects when routeOnly (/ai) or explicit #target is active
+      let rawProjects: Array<{ id?: string; name: string; cwd: string }> = [];
+      let projectCandidates: PreRouterProjectCandidate[] = [];
+      if (routeOnly) {
+        rawProjects = await listPaseoProjectsForRouter(livePaseo);
+        projectCandidates = buildProjectContextSummaries({
+          projects: rawProjects,
+          defaultWorkspaceCwd: curSettings.defaultWorkspaceCwd,
+          chatWorkspaces: curSettings.chatWorkspaces,
+          resolveChatName: (cid) => {
+            const meta =
+              (hasDb ? resolveChatMetaFromDb(paths.dbPath, cid, acct.userId) : null) ??
+              resolveCachedChatMeta(paths.entityLabelsPath, cid);
+            return meta?.chatName || cid;
+          },
+          foregroundAgents,
+          agentContactsMap: agentFeishuContactsMap,
+          formatAge: formatRelativeAgeZh,
+          nowMs,
+        });
+      }
+
+      // Deterministic 0ms shortcut for explicit `/ai #target ...`
+      if (explicitTarget) {
+        const matchedTarget = resolveExplicitTargetMatch(
+          explicitTarget.targetQuery,
+          foregroundAgents,
+          projectCandidates.length > 0 ? projectCandidates : rawProjects,
+        );
+        if (matchedTarget) {
+          appendRouterUsageRecord(paths.routerUsagePath, {
+            ts: Date.now(),
+            chatId: batch.chatId,
+            chatName: batch.chatName,
+            model: "rule/self-cmd-target",
+            mode: curSettings.preRouterMode,
+            action: matchedTarget.kind === "agent" ? "route_to_agent" : "route_to_project",
+            confidence: "high",
+            targetAgentId: matchedTarget.kind === "agent" ? matchedTarget.agentId : null,
+            targetCwd: matchedTarget.kind === "project" ? matchedTarget.cwd : null,
+            applied: true,
+            reason: `显式指令 #${explicitTarget.targetQuery} 命中 ${matchedTarget.label}`,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            toolCalls: 0,
+            latencyMs: 0,
+          });
+          if (matchedTarget.kind === "agent") {
+            return {
+              action: "route_to_agent",
+              targetAgentId: matchedTarget.agentId,
+              cleanedSelfCommandInstruction: explicitTarget.cleanedInstruction,
+              reason: `显式指令 #${explicitTarget.targetQuery} 命中前台会话 ${matchedTarget.label}`,
+            };
+          }
+          return {
+            action: "route_to_project",
+            targetCwd: matchedTarget.cwd,
+            cleanedSelfCommandInstruction: explicitTarget.cleanedInstruction,
+            reason: `显式指令 #${explicitTarget.targetQuery} 命中项目 ${matchedTarget.label}`,
+          };
+        }
+        if (!curSettings.preRouterEnabled) {
+          return { action: "route_default" };
+        }
+      }
+
       const candidates: PreRouterCandidateSession[] = [];
       const seenCandidateIds = new Set<string>();
       const affinityAgentIds = new Set<string>();
+
+      const formatAgentActiveAge = (updatedAtMs?: number): string | undefined => {
+        if (!updatedAtMs || updatedAtMs <= 0) return undefined;
+        return formatRelativeAgeZh(Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000)));
+      };
 
       for (const item of rankedAffinity) {
         if (seenCandidateIds.has(item.agentId)) continue;
@@ -658,6 +923,8 @@ export default function contribute(server: PluginServerContext) {
               : "recent_chat_session",
           title: fg?.title || `近期互动会话 · ${item.chatName || item.chatId}`,
           summary: fg ? `cwd=${fg.cwd || "?"} (${fg.status})` : item.recentTopics[0] || item.chatName,
+          lastActiveAgeLabel: formatAgentActiveAge(fg?.updatedAtMs),
+          recentFeishuContacts: agentFeishuContactsMap.get(item.agentId),
           sameChatAffinity: {
             totalInteractions: item.totalInteractions,
             outboundCount: item.outboundCount,
@@ -685,6 +952,9 @@ export default function contribute(server: PluginServerContext) {
           kind: "outbound_inquiry",
           title: fg?.title || `主动提问回流 · ${inq.chatName || inq.chatId} (跨会话)`,
           summary: `${inq.topicText || inq.questionText}${fg?.cwd ? ` | cwd=${fg.cwd}` : ""}`,
+          lastActiveAgeLabel: formatAgentActiveAge(fg?.updatedAtMs),
+          recentFeishuContacts: agentFeishuContactsMap.get(inq.originAgentId),
+          recentFeishuTopics: agentFeishuTopicsMap.get(inq.originAgentId),
         });
       }
 
@@ -700,10 +970,28 @@ export default function contribute(server: PluginServerContext) {
           kind: "active_workspace",
           title: a.title,
           summary: `cwd=${a.cwd || "?"} (${a.status})`,
+          lastActiveAgeLabel: formatAgentActiveAge(a.updatedAtMs),
+          recentFeishuContacts: agentFeishuContactsMap.get(a.id),
+          recentFeishuTopics: agentFeishuTopicsMap.get(a.id),
         });
       }
 
+      // Pre-populate latest non-empty user turn for top foreground candidates (30s cached, parallel)
+      if (livePaseo && candidates.length > 0) {
+        await Promise.all(
+          candidates.slice(0, 8).map(async (c) => {
+            const fg = foregroundAgentById.get(c.agentId);
+            if (!fg) return;
+            const lastMsg = await fetchAgentLastUserMessage(livePaseo, fg.id, fg.updatedAt);
+            if (lastMsg) {
+              c.lastUserMessage = lastMsg;
+            }
+          }),
+        );
+      }
+
       const routerInput: PreRouterInput = {
+        mode: routeOnly ? "route_only" : "triage",
         chatId: batch.chatId,
         chatName: batch.chatName,
         chatType: batch.chatType,
@@ -713,11 +1001,12 @@ export default function contribute(server: PluginServerContext) {
         quotedMessages,
         recentTimeline: timeline,
         chatHistoryBrief,
-        inflightDraft,
+        inflightDraft: routeOnly ? null : inflightDraft,
         candidates,
+        ...(projectCandidates.length > 0 ? { projectCandidates } : {}),
       };
 
-      const fastRuleDecision = evaluateFastPreRouterRule(routerInput);
+      const fastRuleDecision = routeOnly ? null : evaluateFastPreRouterRule(routerInput);
       if (fastRuleDecision) {
         const fastApplied = curSettings.preRouterMode === "active";
         appendRouterUsageRecord(paths.routerUsagePath, {
@@ -770,39 +1059,61 @@ export default function contribute(server: PluginServerContext) {
               return `[ts=${row.createTime} msgId=${row.msgId}] ${row.senderName || row.senderId}: ${row.content}`;
             },
             listActiveSessions: ({ query }) => {
-              const q = (query || "").toLowerCase();
-              const lines: string[] = [];
-              const ids: string[] = [];
+              const scored: Array<{ score: number; agentId: string; line: string }> = [];
+              const seenIds = new Set<string>();
               for (const inq of allInquiries) {
-                const hay = `${inq.chatName} ${inq.questionText} ${inq.topicText || ""}`.toLowerCase();
-                if (q && !hay.includes(q)) continue;
-                ids.push(inq.originAgentId);
-                lines.push(
-                  `[outbound_inquiry] agentId=${inq.originAgentId} | chat=${inq.chatName || inq.chatId} | question=${(inq.topicText || inq.questionText).slice(0, 120)}`,
-                );
+                const hay = `${inq.chatName} ${inq.questionText} ${inq.topicText || ""}`;
+                const score = countKeywordMatches(hay, query);
+                if (score <= 0) continue;
+                seenIds.add(inq.originAgentId);
+                scored.push({
+                  score: score + 2,
+                  agentId: inq.originAgentId,
+                  line: `[outbound_inquiry] agentId=${inq.originAgentId} | chat=${inq.chatName || inq.chatId} | question=${(inq.topicText || inq.questionText).slice(0, 120)}`,
+                });
               }
               for (const a of foregroundAgents) {
-                const hay = `${a.title} ${a.cwd}`.toLowerCase();
-                if (q && !hay.includes(q)) continue;
-                ids.push(a.id);
-                lines.push(
-                  `[active_workspace] agentId=${a.id} | title=${a.title} | cwd=${a.cwd} | status=${a.status}`,
-                );
+                if (seenIds.has(a.id)) continue;
+                const contacts = agentFeishuContactsMap.get(a.id) ?? [];
+                const topics = agentFeishuTopicsMap.get(a.id) ?? [];
+                const cachedLast = agentLastUserMsgCache.get(a.id)?.text || "";
+                const hay = `${a.title} ${a.cwd} ${contacts.join(" ")} ${topics.join(" ")} ${cachedLast}`;
+                const score = countKeywordMatches(hay, query);
+                if (score <= 0) continue;
+                seenIds.add(a.id);
+                const ageStr = a.updatedAtMs > 0 ? formatRelativeAgeZh(Math.max(0, Math.floor((nowMs - a.updatedAtMs) / 1000))) : "?";
+                const contactStr = contacts.length > 0 ? ` | 关联飞书=${contacts.join(",")}` : "";
+                scored.push({
+                  score,
+                  agentId: a.id,
+                  line: `[active_workspace] agentId=${a.id} | 活跃=${ageStr} | title=${a.title} | cwd=${a.cwd}${contactStr}`,
+                });
               }
+              scored.sort((a, b) => b.score - a.score);
+              const top = scored.slice(0, 15);
               return {
-                text: lines.length > 0 ? lines.slice(0, 15).join("\n") : "未找到匹配的活跃会话",
-                agentIds: ids,
+                text: top.length > 0 ? top.map((s) => s.line).join("\n") : "未找到匹配的活跃会话",
+                agentIds: top.map((s) => s.agentId),
               };
             },
             readSessionBrief: async ({ agentId }) => {
               const inq = allInquiries.find((i) => i.originAgentId === agentId);
               const fg = foregroundAgents.find((a) => a.id === agentId);
               const aff = rankedAffinity.find((a) => a.agentId === agentId);
+              const contacts = agentFeishuContactsMap.get(agentId) ?? [];
+              const topics = agentFeishuTopicsMap.get(agentId) ?? [];
               const parts: string[] = [];
-              if (fg) parts.push(`会话标题: ${fg.title} | cwd=${fg.cwd} | status=${fg.status}`);
+              if (fg) {
+                const ageStr = fg.updatedAtMs > 0 ? formatRelativeAgeZh(Math.max(0, Math.floor((nowMs - fg.updatedAtMs) / 1000))) : "?";
+                parts.push(`会话标题: ${fg.title} | 活跃=${ageStr} | cwd=${fg.cwd} | status=${fg.status}`);
+              }
               if (aff) {
                 parts.push(
                   `与当前飞书会话近期互动: 共 ${aff.totalInteractions} 次（发${aff.outboundCount}/收${aff.replyCount}/路由${aff.routedCount}），最近互动 ${formatRelativeAgeZh(aff.ageSec)}${aff.recentTopics.length > 0 ? `，话题=${aff.recentTopics.join(" ; ")}` : ""}`,
+                );
+              } else if (contacts.length > 0 || topics.length > 0) {
+                parts.push(
+                  `近期飞书沟通: ${contacts.join(", ") || "无"}${topics.length > 0 ? ` | 话题=${topics.join(" ; ")}` : ""}`,
                 );
               }
               if (inq) parts.push(`关联主动提问(${inq.chatName || inq.chatId}): ${inq.topicText || inq.questionText}`);
@@ -810,14 +1121,15 @@ export default function contribute(server: PluginServerContext) {
                 try {
                   const tl = await livePaseo.agents
                     .ref(agentId)
-                    .timeline.refetch({ direction: "tail", limit: 12 });
+                    .timeline.refetch({ direction: "tail", limit: 120 });
                   const snippets: string[] = [];
                   for (const row of tl.entries ?? []) {
                     const item = (row as { item?: { type?: string; text?: string } }).item;
                     if (!item || (item.type !== "user_message" && item.type !== "assistant_message")) continue;
-                    if (item.text?.trim()) {
+                    const cleaned = (item.text ?? "").replace(/\s+/g, " ").trim();
+                    if (cleaned) {
                       snippets.push(
-                        `${item.type === "user_message" ? "用户" : "助手"}: ${item.text.replace(/\s+/g, " ").trim().slice(0, 180)}`,
+                        `${item.type === "user_message" ? "用户" : "助手"}: ${cleaned.slice(0, 180)}`,
                       );
                     }
                   }
@@ -840,6 +1152,7 @@ export default function contribute(server: PluginServerContext) {
         isOwnerActiveRecently: isOwnerActiveRecently(routerInput),
         affinityAgentIds,
         incomingHasMediaOrQuestion: hasIncomingMediaLinkOrQuestion(batch.messages),
+        routeOnly,
       });
 
       appendRouterUsageRecord(paths.routerUsagePath, {
@@ -851,6 +1164,7 @@ export default function contribute(server: PluginServerContext) {
         action: decision.action,
         confidence: decision.confidence,
         targetAgentId: decision.targetAgentId,
+        targetCwd: decision.targetCwd ?? null,
         applied,
         reason: decision.reason,
         inputTokens: decision.usage.inputTokens,
@@ -872,6 +1186,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         action: decision.action,
         targetAgentId: decision.targetAgentId,
+        targetCwd: decision.targetCwd ?? null,
         reason: decision.reason,
       };
     },
@@ -1285,6 +1600,12 @@ export default function contribute(server: PluginServerContext) {
         source: "outbound",
         topic,
       });
+    },
+    onChatRead: ({ agentId, chatId, chatName }) => {
+      if (!isForegroundAffinityEligibleAgent(agentId)) return;
+      const list = (agentRecentReadChats.get(agentId) ?? []).filter((r) => r.chatId !== chatId);
+      list.unshift({ chatId, chatName, at: Date.now() });
+      agentRecentReadChats.set(agentId, list.slice(0, 6));
     },
     onSelfCommandDone: async ({ groupKey, selfCommandMsgId }) => {
       const paths = resolvePaths(settings);

@@ -363,6 +363,11 @@ export function createLarkAgentTools(deps: {
     topic: string;
     trackReply: boolean;
   }) => void;
+  onChatRead?: (info: {
+    agentId: string;
+    chatId: string;
+    chatName: string;
+  }) => void;
   isExternalIncomingTurn?: (agentId: string) => boolean;
 }) {
   const sendReplyFn = deps.sendReply ?? sendLarkReply;
@@ -386,8 +391,9 @@ export function createLarkAgentTools(deps: {
         .optional()
         .describe("可选：只返回该 msg_id 之后的新消息（适合发完消息后查看对方后续回复）"),
     }),
-    async execute({ chatId, limit, anchor, afterMsgId }) {
-      const paths = resolvePaths(deps.getSettings());
+    async execute({ chatId, limit, anchor, afterMsgId }, ctx) {
+      const settings = deps.getSettings();
+      const paths = resolvePaths(settings);
       const trimmedAfter = afterMsgId?.trim() || "";
       const fetchLimit = trimmedAfter ? Math.min(100, Math.max(limit * 2, 50)) : limit;
       const fetched = readRecentMessages(paths.dbPath, chatId, fetchLimit, anchor);
@@ -404,6 +410,16 @@ export function createLarkAgentTools(deps: {
         } else {
           messages = [];
         }
+      }
+      const callerAgentId = ctx?.agent?.id?.trim();
+      if (callerAgentId && messages.length > 0 && deps.onChatRead) {
+        const acct = readLocalAccountInfo(paths, settings.region);
+        const dbMeta =
+          resolveChatMetaFromDb(paths.dbPath, chatId, acct.userId) ??
+          resolveCachedChatMeta(paths.entityLabelsPath, chatId);
+        const cachedMeta = resolvedChatCache.get(chatId);
+        const chatName = dbMeta?.chatName || cachedMeta?.chatName || chatId;
+        deps.onChatRead({ agentId: callerAgentId, chatId, chatName });
       }
       return {
         text:
