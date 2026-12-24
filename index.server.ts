@@ -70,6 +70,7 @@ import { isExternalFeishuHandoffPrompt } from "./server/queue-coalesce";
 import {
   appendRouterUsageRecord,
   evaluateFastPreRouterRule,
+  extractOwnerUserMessageSummary,
   hasIncomingMediaLinkOrQuestion,
   isOwnerActiveRecently,
   runPreRouter,
@@ -157,22 +158,8 @@ export default function contribute(server: PluginServerContext) {
     let text = "";
     try {
       const tl = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 120 });
-      const entries = tl.entries ?? [];
-      const snippets: string[] = [];
-      for (let i = entries.length - 1; i >= 0 && snippets.length < 3; i -= 1) {
-        const item = (entries[i] as { item?: { type?: string; text?: string } }).item;
-        if (item?.type !== "user_message") continue;
-        const cleaned = (item.text ?? "")
-          .replace(/<feishu_messages[\s\S]*?<\/feishu_messages>/gi, "[飞书来信]")
-          .replace(/\s+/g, " ")
-          .trim();
-        if (!cleaned) continue;
-        const snip = cleaned.slice(0, 60);
-        if (!snippets.some((s) => s === snip)) {
-          snippets.push(snip);
-        }
-      }
-      text = snippets.join(" / ").slice(0, 160);
+      const entries = (tl.entries ?? []) as Array<{ item?: { type?: string; text?: string } }>;
+      text = extractOwnerUserMessageSummary(entries);
     } catch {
       // non-fatal
     }

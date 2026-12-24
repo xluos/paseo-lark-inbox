@@ -8,6 +8,8 @@ import {
   appendRouterUsageRecord,
   buildPreRouterMessages,
   evaluateFastPreRouterRule,
+  extractOwnerUserMessageSummary,
+  isInjectedFeishuRelayTurn,
   isOwnerActiveRecently,
   isPureAckOrChatterText,
   parsePreRouterJson,
@@ -437,5 +439,69 @@ describe("pre-router decision parsing, gating, execution, and usage logging", ()
     assert.equal(bodies[0].reasoning_effort, "low");
     assert.equal(bodies[0].max_tokens, 1024);
     assert.equal("reasoning_effort" in bodies[1], false);
+  });
+
+  it("extractOwnerUserMessageSummary skips injected Feishu relay turns and preserves owner instructions", () => {
+    assert.equal(
+      isInjectedFeishuRelayTurn(
+        '收到一条新的飞书消息，请结合上下文起草回复并提交到「飞书收件箱」待主人确认：\n\n<feishu_messages count="1"></feishu_messages>',
+      ),
+      true,
+    );
+    assert.equal(
+      isInjectedFeishuRelayTurn(
+        '你之前通过飞书向「梁嘉成」（chat_id=123）发送的消息收到了新回复：\n<original_inquiry sent_msg_id="1">hi</original_inquiry>',
+      ),
+      true,
+    );
+    assert.equal(isInjectedFeishuRelayTurn("用方案B，浏览态把tab隐藏，看基座支不支持"), false);
+
+    const summary = extractOwnerUserMessageSummary([
+      { item: { type: "user_message", text: "用方案B，你这边能区分出来是那种浏览态的话，就把这个tab隐藏了，看一下现在的插件基座支不支持这种能力" } },
+      { item: { type: "assistant_message", text: "好的，我查下代码" } },
+      { item: { type: "user_message", text: "那先优化我们的插件提示吧，然后在预览态的时候相关按钮都禁用" } },
+      {
+        item: {
+          type: "user_message",
+          text: '收到一条新的飞书消息，请结合上下文起草回复并提交到「飞书收件箱」待主人确认：\n\n<feishu_messages count="1"><feishu_message>🧭 收到，正在分拣…</feishu_message></feishu_messages>',
+        },
+      },
+    ]);
+
+    assert.equal(summary.includes("收到一条新的飞书消息"), false);
+    assert.equal(summary.includes("浏览态"), true);
+    assert.equal(summary.includes("插件基座支不支持"), true);
+    assert.equal(summary.includes("预览态"), true);
+  });
+
+  it("includes AI placeholder receipt ignore rule and anti-keyword-guess guard in triage prompt", () => {
+    const msgs = buildPreRouterMessages(
+      makeInput({
+        candidates: [
+          {
+            agentId: "agent-active",
+            kind: "recent_chat_session",
+            title: "XAgent反馈群：查看自动检查话题",
+            summary: "cwd=/tmp/xagent (idle)",
+            lastActiveAgeLabel: "3分钟前",
+            lastUserMessage:
+              "那先优化我们的插件提示吧，然后在预览态的时候相关按钮都禁用 / 用方案B，你这边能区分出来是那种浏览态的话，就把这个tab隐藏了，看一下现在的插件基座支不支持这种能力",
+            sameChatAffinity: {
+              totalInteractions: 1,
+              outboundCount: 0,
+              replyCount: 0,
+              routedCount: 1,
+              ageLabel: "3分钟前",
+              isMostRecent: true,
+              isMostFrequent: true,
+            },
+          },
+        ],
+      }),
+      true,
+    );
+    assert.ok(msgs[0].content.includes("对方 AI 助手的过渡态占位回执"));
+    assert.ok(msgs[0].content.includes("严禁仅凭标题关键词望文生义"));
+    assert.ok(msgs[1].content.includes("插件基座支不支持"));
   });
 });

@@ -329,6 +329,41 @@ export function appendRouterUsageRecord(logPath: string, record: PreRouterUsageR
   }
 }
 
+export function isInjectedFeishuRelayTurn(rawText: string): boolean {
+  const text = (rawText || "").trim();
+  if (!text) return false;
+  if (/<(?:feishu_messages|feishu_inquiry_replies|original_inquiry)\b/i.test(text)) {
+    return true;
+  }
+  if (/^(?:收到一条新的飞书消息|收到同一个飞书会话|你之前通过飞书向「)/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+export function extractOwnerUserMessageSummary(
+  entries: ReadonlyArray<{ item?: { type?: string; text?: string } }>,
+  options: { maxSnippets?: number; perSnippetChars?: number; maxTotalChars?: number } = {},
+): string {
+  const maxSnippets = options.maxSnippets ?? 3;
+  const perSnippetChars = options.perSnippetChars ?? 70;
+  const maxTotalChars = options.maxTotalChars ?? 180;
+  const snippets: string[] = [];
+  for (let i = entries.length - 1; i >= 0 && snippets.length < maxSnippets; i -= 1) {
+    const item = entries[i]?.item;
+    if (item?.type !== "user_message") continue;
+    const raw = (item.text ?? "").trim();
+    if (!raw || isInjectedFeishuRelayTurn(raw)) continue;
+    const cleaned = raw.replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    const snip = cleaned.slice(0, perSnippetChars);
+    if (!snippets.some((s) => s === snip)) {
+      snippets.push(snip);
+    }
+  }
+  return snippets.join(" / ").slice(0, maxTotalChars);
+}
+
 function truncateText(text: string, maxLen: number): string {
   const cleaned = (text || "").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxLen) return cleaned;
@@ -465,9 +500,11 @@ export function buildPreRouterMessages(
 - **主人已亲自回复**：仔细核对「最近上下文（按时间顺序）」的时间戳、话题与发送者。如果「我(主人)」在本次待判定新消息之后已经针对同一问题/同一话题亲自回复过，应直接选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
 - **实时私聊与闲聊避让**：如果「主人活跃状态」显示主人近几分钟内正亲自在此会话中实时对话（注意区分「我(主人)」手动发言与「我(AI代发)」），且对话已切入与具体业务/代码排查无关的日常闲聊、吐槽、聊 AI 模型/工具或情绪评价（**包括主人手动开启的闲聊话题下对方顺口接话或随口反问**，例如“你用的啥模型”“我们用的 aiden 6.1”“验收累死”“变相降薪”等），应选 \`ignore\` 且 \`confidence: "high"\`，不要打断主人亲自聊天，也**绝对不要把聊 AI 工具/模型版本号的闲聊误当成业务问题补充回流给代码会话**；只有当新消息切回具体的业务排查/需求/页面 bug（如发业务截图/录屏/文档链接、询问具体页面功能/接口状态、或提出新的修改/排查诉求）时，才放行或路由到对应业务会话。
 - **对方答复主人提问**：如果「最近上下文」显示是主人刚才主动向对方提问，而本次新消息只是对方给出的答复或确认，且没有反向向主人提问或指派新待办，**同时也不需要回流给某个前台工作会话继续推进**，才选 \`ignore\` 且 \`confidence: "high"\`。注意：如果该回复明显对应「与当前会话近期互动过的前台工作会话」正在等待的结论/验收反馈/排查结果，应选 \`route_to_agent\` 回流给该会话，不要直接忽略！
+- **对方 AI 助手的过渡态占位回执**：当新消息仅是对方 AI 分身/助手发出的自动受理、分拣或排队中占位提示（例如「收到，正在分拣…」「正在帮您排查/转交，稍等…」「已收到，正在处理中」等，常带「Powered by AI / AI 自动回复 / 助手自动回复」等署名，且不包含任何实质结论、排查结果、追问或新待办），应直接选 \`ignore\` 且 \`confidence: "high"\`，**不要唤醒或路由到任何前台工作会话**，等对方后续发来正式回复再处理。
 - **纯收尾与群内无关消息**：纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”“高效”“是这样的”）、纯表情/点赞、群里别人在互聊与主人无关、或群里其他人已经完整解答完毕时，选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
 - **多会话精准路由（\`route_to_agent\`）**：
-  - 重点参考「与当前飞书会话近期互动过的前台工作会话」（标有【最近一次互动】、【近期互动最多】、互动次数、追踪状态及近期沟通话题）以及「其他活跃前台工作会话索引」中的「会话活跃度」「最近用户指令」「关联飞书」线索；同一项目/同一联系人有多个会话时，**优先近期高活跃会话**（刚活跃几分钟/几小时的远优先于 1～2 天未动的老会话）。
+  - 重点参考「与当前飞书会话近期互动过的前台工作会话」（标有【最近一次互动】、【近期互动最多】、互动次数、追踪状态及近期沟通话题）以及「其他活跃前台工作会话索引」中的「会话活跃度」「最近用户指令」「关联飞书」线索；同一项目/同一联系人有多个会话时，**优先近期高活跃会话**（刚活跃几分钟/几小时的远优先于数小时/1～2 天未动的老会话）。
+  - **严禁仅凭标题关键词望文生义**：如果当前飞书会话已有刚互动过或近期高活跃的候选会话，而你通过 \`list_active_sessions\` 搜到了另一个数小时未活跃的老会话疑似标题撞词（例如都带“自动检查”“可见”等通用词），**绝对不要直接选中老会话**，必须先调用 \`read_session_brief\` 对比核实两个会话的真实上下文后再做决定。
   - 同一联系人/群可能与主人多个不同前台会话沟通过不同事项：请结合本次消息内容、最近上下文与各候选会话的标题/近期话题/最近用户指令综合判断（若有 2 个以上会话疑似相关或拿不准，优先调用 \`read_session_brief\` 核实），命中具体正在推进的任务时选 \`route_to_agent\`，且 \`targetAgentId\` 必须严格取自候选列表（或工具返回）的 \`agentId\`。
   - 若消息明显属于一个全新且与所有前台工作会话无关的话题，再选 \`route_default\`。
 - 若不确定，返回 \`route_default\` 且 \`confidence: "low"\` 或 \`"medium"\`。${toolHint}
@@ -560,7 +597,7 @@ export function buildPreRouterMessages(
             : "";
         const activePart = c.lastActiveAgeLabel ? ` | 会话活跃=${c.lastActiveAgeLabel}` : "";
         const lastPromptPart = c.lastUserMessage?.trim()
-          ? ` | 最近用户指令=${truncateText(c.lastUserMessage, 90)}`
+          ? ` | 最近用户指令=${truncateText(c.lastUserMessage, 160)}`
           : "";
         lines.push(
           `- ${tagText}agentId=${c.agentId} | 最近互动=${aff.ageLabel}${activePart} | 近期互动=${aff.totalInteractions}次(${counts}) | title=${truncateText(c.title, 60)} | summary=${truncateText(c.summary, 100)}${lastPromptPart}${topicPart}`,
@@ -578,7 +615,7 @@ export function buildPreRouterMessages(
           extras.push(`会话活跃=${c.lastActiveAgeLabel}`);
         }
         if (c.lastUserMessage?.trim()) {
-          extras.push(`最近用户指令=${truncateText(c.lastUserMessage, 90)}`);
+          extras.push(`最近用户指令=${truncateText(c.lastUserMessage, 160)}`);
         }
         if (c.recentFeishuContacts && c.recentFeishuContacts.length > 0) {
           extras.push(`关联飞书=${truncateText(c.recentFeishuContacts.join(", "), 60)}`);
