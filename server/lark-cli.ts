@@ -11,7 +11,7 @@ import {
   upsertCachedSenders,
 } from "./entity-labels";
 import type { ResolvedPaths } from "./paths";
-import { resolveMentionUsersByNames } from "./sqlite-reader";
+import { resolveMentionUsersByNames, type QuotedMessageSummary } from "./sqlite-reader";
 
 export interface CommandOutput {
   code: number;
@@ -1167,6 +1167,133 @@ export async function stopAgentViaCli(
     ok: false,
     output: res.stderr || res.stdout || `paseo agent stop exited with code ${res.code}`,
   };
+}
+
+const FETCH_MESSAGES_BY_IDS_PY = [
+  "import base64, json, sys",
+  "from larkx.auth import LarkAuth",
+  "from larkx.client import LarkClient",
+  "from larkx.proto import decoders",
+  "ids = [str(x).strip() for x in json.loads(sys.argv[1]) if str(x).strip()]",
+  "if not ids:",
+  "    print('{}')",
+  "    raise SystemExit(0)",
+  "client = LarkClient(LarkAuth())",
+  "resp = client.api('messages.PullMessagesByIdsRequest', {'messageIds': ids}) or {}",
+  "msgs = resp.get('messages') or {}",
+  "chatters = resp.get('chatters') or {}",
+  "out = {}",
+  "for mid in ids:",
+  "    m = msgs.get(mid)",
+  "    if not m:",
+  "        continue",
+  "    raw = m.get('content')",
+  "    if isinstance(raw, str):",
+  "        try:",
+  "            raw = base64.b64decode(raw)",
+  "        except Exception:",
+  "            raw = b''",
+  "    mtype = decoders.enum_to_int(m.get('type', 4))",
+  "    summary, data = ('', {})",
+  "    if isinstance(raw, (bytes, bytearray)) and raw:",
+  "        summary, data = decoders.decode_message_content(mtype, bytes(raw))",
+  "    hdr = (data or {}).get('cardHeader') or {}",
+  "    from_id = str(m.get('fromId') or '')",
+  "    ch = chatters.get(from_id) or {}",
+  "    sender_name = str(ch.get('localizedName') or ch.get('name') or ch.get('enUsName') or '')",
+  "    out[mid] = {",
+  "        'senderId': from_id,",
+  "        'senderName': sender_name,",
+  "        'createTime': int(m.get('createTime') or 0),",
+  "        'msgType': mtype,",
+  "        'parentId': str(m.get('parentId') or ''),",
+  "        'anchor': str(m.get('threadId') or m.get('rootId') or ''),",
+  "        'content': summary or '',",
+  "        'title': str(hdr.get('title') or hdr.get('mainTitle') or ''),",
+  "        'cardDesc': str((data or {}).get('cardDesc') or ''),",
+  "        'jsonCard': str((data or {}).get('jsonCard') or ''),",
+  "    }",
+  "print(json.dumps(out, ensure_ascii=False))",
+].join("\n");
+
+/**
+ * Batch-fetches messages by ID from Feishu via PullMessagesByIdsRequest (read-only),
+ * e.g. when a quoted parent message is older than the local SQLite history.
+ */
+export async function fetchMessagesByIds(
+  paths: ResolvedPaths,
+  region: string,
+  msgIds: string[],
+  options?: { myUserId?: string },
+): Promise<Map<string, QuotedMessageSummary>> {
+  const uniqueIds = [...new Set(msgIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id)))];
+  const result = new Map<string, QuotedMessageSummary>();
+  if (uniqueIds.length === 0 || !existsSync(paths.pythonBin)) return result;
+
+  const myUserId = options?.myUserId?.trim() || "";
+  for (let i = 0; i < uniqueIds.length; i += 20) {
+    const chunk = uniqueIds.slice(i, i + 20);
+    const res = await runProcess(
+      paths.pythonBin,
+      ["-c", FETCH_MESSAGES_BY_IDS_PY, JSON.stringify(chunk)],
+      {
+        cwd: paths.larkxDir,
+        timeoutMs: 12_000,
+        env: {
+          LARKX_HOME: paths.larkxHome,
+          LARKX_REGION: region,
+        },
+      },
+    );
+    if (res.code !== 0 || !res.stdout) continue;
+    try {
+      const parsed = JSON.parse(res.stdout) as Record<
+        string,
+        {
+          senderId?: string;
+          senderName?: string;
+          createTime?: number;
+          msgType?: number;
+          parentId?: string;
+          anchor?: string;
+          content?: string;
+          title?: string;
+          cardDesc?: string;
+          jsonCard?: string;
+        }
+      >;
+      if (!parsed || typeof parsed !== "object") continue;
+      for (const [mid, item] of Object.entries(parsed)) {
+        if (!item || typeof item !== "object") continue;
+        const jsonCard = typeof item.jsonCard === "string" ? item.jsonCard : "";
+        const extracted = jsonCard
+          ? extractCardTextFromJsonCard(jsonCard, {
+              title: item.title,
+              cardDesc: item.cardDesc,
+            })
+          : null;
+        const finalContent =
+          extracted || (typeof item.content === "string" ? item.content.trim() : "");
+        const senderId = String(item.senderId ?? "").trim();
+        const senderName = String(item.senderName ?? "").trim();
+        const parentId = String(item.parentId ?? "").trim();
+        result.set(mid, {
+          msgId: mid,
+          senderId,
+          senderName,
+          direction: myUserId && senderId === myUserId ? "out" : "in",
+          content: finalContent,
+          createTime: Number(item.createTime ?? 0),
+          anchor: String(item.anchor ?? ""),
+          ...(parentId ? { parentId } : {}),
+          ...(item.msgType ? { msgType: Number(item.msgType) } : {}),
+        });
+      }
+    } catch {
+      // Ignore malformed stdout and keep best-effort local fallback
+    }
+  }
+  return result;
 }
 
 const HYDRATE_CARDS_PY = [

@@ -43,6 +43,13 @@ export interface PreRouterCandidateSession {
 export interface PreRouterContextMessage {
   msgId?: string;
   anchor?: string;
+  parentId?: string;
+  quotedMessage?: {
+    msgId: string;
+    senderName: string;
+    direction?: "in" | "out";
+    content: string;
+  };
   senderName: string;
   direction: "in" | "out";
   content: string;
@@ -562,7 +569,12 @@ export function buildPreRouterMessages(
         ...(m.msgId ? [`msgId=${m.msgId}`] : []),
         ...(m.anchor ? [`anchor=${m.anchor}`] : []),
       ].join(" ");
-      lines.push(`- [${meta}] ${who}: ${truncateText(m.content, 200)}`);
+      const quoteTag = m.quotedMessage
+        ? ` [引用 msgId=${m.quotedMessage.msgId} ${m.quotedMessage.direction === "out" ? "我" : m.quotedMessage.senderName || "对方"}: 「${truncateText(m.quotedMessage.content, 100)}」]`
+        : m.parentId
+          ? ` [引用 msgId=${m.parentId}]`
+          : "";
+      lines.push(`- [${meta}]${quoteTag} ${who}: ${truncateText(m.content, 200)}`);
     }
   }
 

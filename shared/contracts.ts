@@ -676,6 +676,15 @@ export const checkAuthRpc = defineRpc({
   }),
 });
 
+export const ChatHistoryQuotedMessageSchema = z.object({
+  msgId: z.string(),
+  senderId: z.string(),
+  senderName: z.string(),
+  direction: z.enum(["in", "out"]),
+  content: z.string(),
+  createTime: z.number(),
+});
+
 export const ChatHistoryMessageSchema = z.object({
   id: z.number(),
   msgId: z.string(),
@@ -685,6 +694,8 @@ export const ChatHistoryMessageSchema = z.object({
   content: z.string(),
   createTime: z.number(),
   anchor: z.string(),
+  parentId: z.string().optional(),
+  quotedMessage: ChatHistoryQuotedMessageSchema.optional(),
   msgType: z.number(),
   isAgentSent: z.boolean(),
   atMe: z.boolean(),

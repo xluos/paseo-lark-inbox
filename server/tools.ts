@@ -23,6 +23,7 @@ import {
   findCachedP2pChatIdBySenderId,
   markOnlineLookupMisses,
   resolveCachedChatMeta,
+  resolveCachedEntityLabels,
   searchCachedChats,
   upsertCachedChats,
   upsertCachedSenders,
@@ -33,6 +34,7 @@ import {
   downloadLarkMessageImages,
   extractInlineAtMentionNames,
   fetchFullCardMessagesByIds,
+  fetchMessagesByIds,
   parseLarkOnlineSearchOutput,
   pullSelfReactionsForMessages,
   queryChatMetaBatch,
@@ -51,6 +53,7 @@ import {
   resolveChatMetaFromDb,
   resolveEffectiveReplyMode,
   searchLocalChatsDetailed,
+  type QuotedMessageSummary,
 } from "./sqlite-reader";
 import { evaluateAutoReply, evaluateOutboundAutoSend, type DraftStore } from "./store";
 
@@ -400,6 +403,33 @@ function buildSearchSnippet(text: string, query: string, maxLen = 280): string {
   return `${prefix}${text.slice(start, end)}${suffix}`;
 }
 
+function formatQuotedInlinePreview(content: string, maxLen = 180): string {
+  const singleLine = (content || "").replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen)}…`;
+}
+
+export function formatQuotedInlineTag(
+  parentId: string | undefined,
+  quotedMessage:
+    | Pick<QuotedMessageSummary, "msgId" | "senderId" | "senderName" | "direction" | "content">
+    | undefined,
+): string {
+  const pid = (parentId || "").trim();
+  if (!pid && !quotedMessage) return "";
+  if (!quotedMessage) {
+    return ` [引用 msg_id=${pid}]`;
+  }
+  const who =
+    quotedMessage.direction === "out"
+      ? "我"
+      : quotedMessage.senderName || quotedMessage.senderId || "未知";
+  const preview = formatQuotedInlinePreview(quotedMessage.content);
+  return preview
+    ? ` [引用 msg_id=${quotedMessage.msgId} ${who}: 「${preview}」]`
+    : ` [引用 msg_id=${quotedMessage.msgId} ${who}]`;
+}
+
 export function createLarkAgentTools(deps: {
   server: PluginServerContext;
   getSettings: () => LarkInboxSettings;
@@ -413,6 +443,7 @@ export function createLarkAgentTools(deps: {
   pullSelfReactions?: typeof pullSelfReactionsForMessages;
   downloadMessageImages?: typeof downloadLarkMessageImages;
   hydrateCardMessages?: typeof fetchFullCardMessagesByIds;
+  fetchMessagesByIds?: typeof fetchMessagesByIds;
   onSelfCommandDone?: (info: { groupKey: string; selfCommandMsgId?: string }) => Promise<void> | void;
   onOutboundChatSent?: (info: {
     agentId: string;
@@ -433,7 +464,9 @@ export function createLarkAgentTools(deps: {
   const pullSelfReactionsFn = deps.pullSelfReactions ?? pullSelfReactionsForMessages;
   const downloadMessageImagesFn = deps.downloadMessageImages ?? downloadLarkMessageImages;
   const hydrateCardMessagesFn = deps.hydrateCardMessages ?? fetchFullCardMessagesByIds;
+  const fetchMessagesByIdsFn = deps.fetchMessagesByIds ?? fetchMessagesByIds;
   const hydratedCardCache = new Map<string, string>();
+  const fetchedQuotedMsgCache = new Map<string, QuotedMessageSummary>();
   const resolvedChatCache = new Map<
     string,
     { chatName: string; chatType: "p2p" | "group" | "topic_group" | "unknown" }
@@ -441,7 +474,7 @@ export function createLarkAgentTools(deps: {
   const readMessagesTool = defineAgentTool({
     name: "lark_read_messages",
     description:
-      "只读查询指定飞书会话（或话题）的最近本地消息记录，用于补充回复上下文或查看发完消息后的后续回复。",
+      "只读查询指定飞书会话（或话题）的最近本地消息记录（含被引用原消息的 msg_id 与原文预览），用于补充回复上下文或查看发完消息后的后续回复。",
     input: z.object({
       chatId: z.string().min(1).describe("飞书会话 chat_id"),
       limit: z.number().int().min(1).max(50).default(20).describe("拉取条数，默认 20"),
@@ -473,9 +506,25 @@ export function createLarkAgentTools(deps: {
       }
 
       const toHydrate: string[] = [];
+      const missingParentIds: string[] = [];
       for (const m of sliced) {
         if (m.needsCardHydration && /^\d+$/.test(m.msgId) && !hydratedCardCache.has(m.msgId)) {
           toHydrate.push(m.msgId);
+        }
+        if (
+          m.quotedMessage?.needsCardHydration &&
+          /^\d+$/.test(m.quotedMessage.msgId) &&
+          !hydratedCardCache.has(m.quotedMessage.msgId)
+        ) {
+          toHydrate.push(m.quotedMessage.msgId);
+        }
+        if (
+          m.parentId &&
+          !m.quotedMessage &&
+          /^\d+$/.test(m.parentId) &&
+          !fetchedQuotedMsgCache.has(m.parentId)
+        ) {
+          missingParentIds.push(m.parentId);
         }
       }
       if (toHydrate.length > 0) {
@@ -492,10 +541,50 @@ export function createLarkAgentTools(deps: {
           // Keep best-effort local fallback content when remote hydration fails
         }
       }
+      if (missingParentIds.length > 0) {
+        try {
+          const acct = readLocalAccountInfo(paths, settings.region);
+          const remoteParents = await fetchMessagesByIdsFn(paths, settings.region, missingParentIds, {
+            myUserId: acct.userId,
+          });
+          const senderIdsToResolve = [...remoteParents.values()]
+            .filter((item) => !item.senderName && item.senderId)
+            .map((item) => item.senderId);
+          const cachedSenderNames =
+            senderIdsToResolve.length > 0
+              ? resolveCachedEntityLabels(paths.entityLabelsPath, "sender", senderIdsToResolve)
+              : {};
+          for (const [mid, item] of remoteParents.entries()) {
+            const enriched: QuotedMessageSummary = {
+              ...item,
+              senderName: item.senderName || cachedSenderNames[item.senderId] || "",
+            };
+            if (fetchedQuotedMsgCache.size >= 500) {
+              const oldestKey = fetchedQuotedMsgCache.keys().next().value;
+              if (oldestKey !== undefined) fetchedQuotedMsgCache.delete(oldestKey);
+            }
+            fetchedQuotedMsgCache.set(mid, enriched);
+          }
+        } catch {
+          // Keep best-effort fallback when remote parent lookup fails
+        }
+      }
 
-      const messages = sliced.map(({ needsCardHydration: _needsHydration, ...rest }) => {
+      const messages = sliced.map(({ needsCardHydration: _needsHydration, quotedMessage, ...rest }) => {
         const hydrated = hydratedCardCache.get(rest.msgId);
-        return hydrated ? { ...rest, content: hydrated } : rest;
+        const resolvedQuoteRaw =
+          quotedMessage ?? (rest.parentId ? fetchedQuotedMsgCache.get(rest.parentId) : undefined);
+        let cleanQuote: Omit<QuotedMessageSummary, "needsCardHydration"> | undefined;
+        if (resolvedQuoteRaw) {
+          const { needsCardHydration: _qNeedsHydration, ...quoteRest } = resolvedQuoteRaw;
+          const hydratedQuote = hydratedCardCache.get(quoteRest.msgId);
+          cleanQuote = hydratedQuote ? { ...quoteRest, content: hydratedQuote } : quoteRest;
+        }
+        return {
+          ...rest,
+          ...(hydrated ? { content: hydrated } : {}),
+          ...(cleanQuote ? { quotedMessage: cleanQuote } : {}),
+        };
       });
 
       const callerAgentId = ctx?.agent?.id?.trim();
@@ -517,7 +606,7 @@ export function createLarkAgentTools(deps: {
             : messages
                 .map(
                   (m) =>
-                    `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
+                    `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""}${formatQuotedInlineTag(m.parentId, m.quotedMessage)} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
                 )
                 .join("\n"),
         structuredContent: {

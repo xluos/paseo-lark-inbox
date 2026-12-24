@@ -508,49 +508,90 @@ export interface QuotedMessageSummary {
   createTime: number;
   anchor: string;
   parentId?: string;
+  msgType?: number;
+  needsCardHydration?: boolean;
 }
 
-export function readMessageById(dbPath: string, msgId: string): QuotedMessageSummary | null {
-  if (!existsSync(dbPath) || !msgId.trim()) return null;
-  const db = openReadOnly(dbPath);
+function queryMessagesByIdsInDb(
+  db: DatabaseSync,
+  msgIds: Iterable<string>,
+): Map<string, QuotedMessageSummary> {
+  const unique = [...new Set([...msgIds].map((id) => id.trim()).filter(Boolean))];
+  const out = new Map<string, QuotedMessageSummary>();
+  if (unique.length === 0) return out;
+  const placeholders = unique.map(() => "?").join(",");
+  const selectCols = (cols: string): Array<Record<string, unknown>> =>
+    db
+      .prepare(`SELECT ${cols} FROM messages WHERE msg_id IN (${placeholders})`)
+      .all(...unique) as Array<Record<string, unknown>>;
+
+  let rows: Array<Record<string, unknown>>;
   try {
-    let r: Record<string, unknown> | undefined;
+    rows = selectCols(
+      "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, parent_id",
+    );
+  } catch {
     try {
-      r = db
-        .prepare(
-          `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id
-           FROM messages
-           WHERE msg_id = ?
-           LIMIT 1`,
-        )
-        .get(msgId.trim()) as Record<string, unknown> | undefined;
+      rows = selectCols(
+        "msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id",
+      );
     } catch {
-      r = db
-        .prepare(
-          `SELECT msg_id, sender_id, sender_name, direction, content, create_time, anchor
-           FROM messages
-           WHERE msg_id = ?
-           LIMIT 1`,
-        )
-        .get(msgId.trim()) as Record<string, unknown> | undefined;
+      try {
+        rows = selectCols(
+          "msg_id, sender_id, sender_name, direction, content, create_time, anchor",
+        );
+      } catch {
+        return out;
+      }
     }
-    if (!r) return null;
-    const parentId = typeof r.parent_id === "string" && r.parent_id.trim() ? r.parent_id.trim() : "";
-    return {
-      msgId: String(r.msg_id ?? ""),
+  }
+
+  for (const r of rows) {
+    const mid = String(r.msg_id ?? "").trim();
+    if (!mid || out.has(mid)) continue;
+    const rawContent = String(r.content ?? "");
+    const contentData = String(r.content_data ?? "");
+    const msgType = Number(r.msg_type ?? 0);
+    const formatted = formatStoredMessageContent(rawContent, contentData, msgType);
+    const parentId =
+      typeof r.parent_id === "string" && r.parent_id.trim() ? r.parent_id.trim() : "";
+    out.set(mid, {
+      msgId: mid,
       senderId: String(r.sender_id ?? ""),
       senderName: String(r.sender_name ?? ""),
       direction: String(r.direction ?? "in"),
-      content: String(r.content ?? ""),
+      content: formatted.content,
       createTime: Number(r.create_time ?? 0),
       anchor: String(r.anchor ?? ""),
       ...(parentId ? { parentId } : {}),
-    };
+      ...(msgType ? { msgType } : {}),
+      ...(formatted.needsRemoteHydration ? { needsCardHydration: true } : {}),
+    });
+  }
+  return out;
+}
+
+export function readMessagesByIds(
+  dbPath: string,
+  msgIds: Iterable<string>,
+): Map<string, QuotedMessageSummary> {
+  if (!existsSync(dbPath)) return new Map();
+  const unique = [...new Set([...msgIds].map((id) => id.trim()).filter(Boolean))];
+  if (unique.length === 0) return new Map();
+  const db = openReadOnly(dbPath);
+  try {
+    return queryMessagesByIdsInDb(db, unique);
   } catch {
-    return null;
+    return new Map();
   } finally {
     db.close();
   }
+}
+
+export function readMessageById(dbPath: string, msgId: string): QuotedMessageSummary | null {
+  const trimmed = msgId.trim();
+  if (!existsSync(dbPath) || !trimmed) return null;
+  return readMessagesByIds(dbPath, [trimmed]).get(trimmed) ?? null;
 }
 
 export function readRecentMessages(
@@ -566,6 +607,8 @@ export function readRecentMessages(
   content: string;
   createTime: number;
   anchor: string;
+  parentId: string;
+  quotedMessage?: QuotedMessageSummary;
   position: number;
   inThread: boolean;
   msgType: number;
@@ -596,32 +639,59 @@ export function readRecentMessages(
     let rows: Array<Record<string, unknown>>;
     try {
       rows = queryRows(
-        "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, position",
+        "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, parent_id, position",
       );
     } catch {
       try {
-        rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor, position");
+        rows = queryRows(
+          "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, position",
+        );
       } catch {
-        rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor");
+        try {
+          rows = queryRows(
+            "msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id, position",
+          );
+        } catch {
+          try {
+            rows = queryRows(
+              "msg_id, sender_id, sender_name, direction, content, create_time, anchor, position",
+            );
+          } catch {
+            rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor");
+          }
+        }
       }
     }
     const isTopicGroup = queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId);
+    const parentIds = new Set<string>();
+    for (const r of rows) {
+      const msgId = String(r.msg_id ?? "").trim();
+      const pid = typeof r.parent_id === "string" ? r.parent_id.trim() : "";
+      if (pid && pid !== msgId) parentIds.add(pid);
+    }
+    const quotedMap = parentIds.size > 0 ? queryMessagesByIdsInDb(db, parentIds) : new Map();
 
     return rows.reverse().map((r) => {
+      const msgId = String(r.msg_id ?? "");
       const msgAnchor = String(r.anchor ?? "");
+      const rawParentId = typeof r.parent_id === "string" ? r.parent_id.trim() : "";
+      const parentId = rawParentId && rawParentId !== msgId ? rawParentId : "";
+      const quotedMessage = parentId ? quotedMap.get(parentId) : undefined;
       const position = Number(r.position ?? 0);
       const msgType = Number(r.msg_type ?? 0);
       const rawContent = String(r.content ?? "");
       const contentData = String(r.content_data ?? "");
       const formatted = formatStoredMessageContent(rawContent, contentData, msgType);
       return {
-        msgId: String(r.msg_id ?? ""),
+        msgId,
         senderId: String(r.sender_id ?? ""),
         senderName: String(r.sender_name ?? ""),
         direction: String(r.direction ?? "in"),
         content: formatted.content,
         createTime: Number(r.create_time ?? 0),
         anchor: msgAnchor,
+        parentId,
+        ...(quotedMessage ? { quotedMessage } : {}),
         position,
         inThread: Boolean(msgAnchor) && (isTopicGroup || position < 0),
         msgType,
@@ -655,6 +725,15 @@ export function readChatTimeline(
     content: string;
     createTime: number;
     anchor: string;
+    parentId?: string;
+    quotedMessage?: {
+      msgId: string;
+      senderId: string;
+      senderName: string;
+      direction: "in" | "out";
+      content: string;
+      createTime: number;
+    };
     msgType: number;
     isAgentSent: boolean;
     atMe: boolean;
@@ -668,31 +747,43 @@ export function readChatTimeline(
   try {
     const hasCursor =
       options.beforeCreateTime !== undefined && options.beforeId !== undefined;
-    const sql = hasCursor
-      ? `SELECT id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, msg_type, position
-         FROM messages
-         WHERE chat_id = ?
-           AND (create_time < ? OR (create_time = ? AND id < ?))
-         ORDER BY create_time DESC, position DESC, id DESC
-         LIMIT ?`
-      : `SELECT id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, msg_type, position
-         FROM messages
-         WHERE chat_id = ?
-         ORDER BY create_time DESC, position DESC, id DESC
-         LIMIT ?`;
-    const rawRows = (
-      hasCursor
-        ? db
-            .prepare(sql)
-            .all(
-              chatId,
-              options.beforeCreateTime!,
-              options.beforeCreateTime!,
-              options.beforeId!,
-              limit + 1,
-            )
-        : db.prepare(sql).all(chatId, limit + 1)
-    ) as Array<Record<string, unknown>>;
+    const queryTimelineRows = (cols: string): Array<Record<string, unknown>> => {
+      const sql = hasCursor
+        ? `SELECT ${cols}
+           FROM messages
+           WHERE chat_id = ?
+             AND (create_time < ? OR (create_time = ? AND id < ?))
+           ORDER BY create_time DESC, position DESC, id DESC
+           LIMIT ?`
+        : `SELECT ${cols}
+           FROM messages
+           WHERE chat_id = ?
+           ORDER BY create_time DESC, position DESC, id DESC
+           LIMIT ?`;
+      return (
+        hasCursor
+          ? db
+              .prepare(sql)
+              .all(
+                chatId,
+                options.beforeCreateTime!,
+                options.beforeCreateTime!,
+                options.beforeId!,
+                limit + 1,
+              )
+          : db.prepare(sql).all(chatId, limit + 1)
+      ) as Array<Record<string, unknown>>;
+    };
+    let rawRows: Array<Record<string, unknown>>;
+    try {
+      rawRows = queryTimelineRows(
+        "id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, parent_id, msg_type, position",
+      );
+    } catch {
+      rawRows = queryTimelineRows(
+        "id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, msg_type, position",
+      );
+    }
 
     const hasMore = rawRows.length > limit;
     const sliced = hasMore ? rawRows.slice(0, limit) : rawRows;
@@ -714,6 +805,14 @@ export function readChatTimeline(
       }
     }
 
+    const parentIds = new Set<string>();
+    for (const r of sliced) {
+      const mid = String(r.msg_id ?? "").trim();
+      const pid = typeof r.parent_id === "string" ? r.parent_id.trim() : "";
+      if (pid && pid !== mid) parentIds.add(pid);
+    }
+    const quotedMap = parentIds.size > 0 ? queryMessagesByIdsInDb(db, parentIds) : new Map();
+
     const effectiveNames = new Set(myNames);
     if (myUserId) {
       for (const r of sliced) {
@@ -734,6 +833,24 @@ export function readChatTimeline(
       const rawDir = String(r.direction ?? "in");
       const direction: "in" | "out" =
         rawDir === "out" || (Boolean(myUserId) && senderId === myUserId) ? "out" : "in";
+      const rawParentId = typeof r.parent_id === "string" ? r.parent_id.trim() : "";
+      const parentId = rawParentId && rawParentId !== msgId ? rawParentId : "";
+      const quotedRaw = parentId ? quotedMap.get(parentId) : undefined;
+      const quotedMessage = quotedRaw
+        ? {
+            msgId: quotedRaw.msgId,
+            senderId: quotedRaw.senderId,
+            senderName: quotedRaw.senderName,
+            direction: (
+              quotedRaw.direction === "out" ||
+              (Boolean(myUserId) && quotedRaw.senderId === myUserId)
+                ? "out"
+                : "in"
+            ) as "in" | "out",
+            content: quotedRaw.content,
+            createTime: quotedRaw.createTime,
+          }
+        : undefined;
       return {
         id: Number(r.id ?? 0),
         msgId,
@@ -743,6 +860,8 @@ export function readChatTimeline(
         content,
         createTime: Number(r.create_time ?? 0),
         anchor: String(r.anchor ?? ""),
+        ...(parentId ? { parentId } : {}),
+        ...(quotedMessage ? { quotedMessage } : {}),
         msgType,
         isAgentSent: agentSentIds.has(msgId),
         atMe:

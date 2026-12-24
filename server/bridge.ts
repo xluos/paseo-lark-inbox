@@ -13,10 +13,16 @@ import {
 import { matchesInquiryTarget, type OutboundInquiry } from "./inquiries";
 import {
   findCachedP2pChatIdBySenderId,
+  resolveCachedEntityLabels,
   upsertCachedChats,
   upsertCachedSenders,
 } from "./entity-labels";
-import { queryBotStatusBatch, recallLarkMessage, resolveP2pChatIdOnline } from "./lark-cli";
+import {
+  fetchMessagesByIds,
+  queryBotStatusBatch,
+  recallLarkMessage,
+  resolveP2pChatIdOnline,
+} from "./lark-cli";
 import { parseCsvList, readLocalAccountInfo, resolvePaths, type ResolvedPaths } from "./paths";
 import {
   checkGroupFollowUpSignal,
@@ -27,6 +33,7 @@ import {
   queryNewReactionEvents,
   queryNewRows,
   readMessageById,
+  readMessagesByIds,
   readOwnerStyleSamples,
   readRawMessageById,
   readSurroundingMessages,
@@ -422,9 +429,32 @@ function buildSmartAutoReplyContext(
   return `\n${lines.join("\n")}\n`;
 }
 
+function renderInlineQuotedMessageXml(
+  parentId: string,
+  quotedMap?: ReadonlyMap<string, QuotedMessageSummary>,
+): string {
+  const pid = (parentId || "").trim();
+  if (!pid) return "";
+  const quoted = quotedMap?.get(pid);
+  if (!quoted) {
+    return `\n    <quoted_message msg_id="${escapeXml(pid)}" unresolved="true"/>`;
+  }
+  const dirAttr = quoted.direction === "out" ? ' direction="out"' : "";
+  const senderDisplay =
+    quoted.direction === "out"
+      ? quoted.senderName || "我"
+      : quoted.senderName || quoted.senderId;
+  return `\n    <quoted_message msg_id="${escapeXml(quoted.msgId)}"${dirAttr}>
+      <sender id="${escapeXml(quoted.senderId)}" name="${escapeXml(senderDisplay)}"/>
+      <timestamp unix="${quoted.createTime}">${escapeXml(formatUnixSec(quoted.createTime))}</timestamp>
+      <content>${escapeXml(quoted.content)}</content>
+    </quoted_message>`;
+}
+
 export function buildInquiryReplyPrompt(
   inquiry: OutboundInquiry,
   msgs: RawLarkMessage[],
+  quotedMessages?: ReadonlyMap<string, QuotedMessageSummary>,
 ): string {
   const latest = msgs[msgs.length - 1];
   const chatName = latest.chatName || inquiry.chatName || latest.chatId;
@@ -434,7 +464,7 @@ export function buildInquiryReplyPrompt(
     <chat id="${escapeXml(m.chatId)}" name="${escapeXml(m.chatName || chatName)}" type="${escapeXml(m.chatType)}" anchor="${escapeXml(m.anchor)}"${isMessageInThread(m) ? ' in_thread="true"' : ""}/>
     <sender id="${escapeXml(m.senderId)}" name="${escapeXml(m.senderName || m.senderId)}"/>
     <msg_id>${escapeXml(m.msgId)}</msg_id>
-    <timestamp unix="${m.createTime}">${escapeXml(formatUnixSec(m.createTime))}</timestamp>
+    <timestamp unix="${m.createTime}">${escapeXml(formatUnixSec(m.createTime))}</timestamp>${m.parentId && m.parentId !== m.msgId ? renderInlineQuotedMessageXml(m.parentId, quotedMessages) : ""}
     <content>${escapeXml(m.content)}</content>
   </feishu_message>`,
     )
@@ -542,6 +572,7 @@ export function buildHandoffPrompt(
   styleSamples?: OwnerStyleSamples,
   groupState?: GroupAutoReplyState,
   followUpReason?: GroupFollowUpReason | null,
+  quotedMessages?: ReadonlyMap<string, QuotedMessageSummary>,
 ): string {
   const latest = msgs[msgs.length - 1];
   const chatName = latest.chatName || latest.chatId;
@@ -560,7 +591,7 @@ export function buildHandoffPrompt(
     <msg_id>${escapeXml(m.msgId)}</msg_id>
     <at_me>${m.atMe ? "true" : "false"}</at_me>
     <trigger_reason>${escapeXml(triggerReason)}</trigger_reason>
-    <timestamp unix="${m.createTime}">${escapeXml(formatUnixSec(m.createTime))}</timestamp>
+    <timestamp unix="${m.createTime}">${escapeXml(formatUnixSec(m.createTime))}</timestamp>${m.parentId && m.parentId !== m.msgId ? renderInlineQuotedMessageXml(m.parentId, quotedMessages) : ""}
     <content>${escapeXml(m.content)}</content>
   </feishu_message>`,
     )
@@ -1738,13 +1769,55 @@ export class LarkMessageBridge {
         }
       }
 
+      const resolveIncomingQuotedMessages = async (): Promise<Map<string, QuotedMessageSummary>> => {
+        const parentIds = [
+          ...new Set(
+            group.msgs
+              .map((m) => (m.parentId && m.parentId !== m.msgId ? m.parentId.trim() : ""))
+              .filter(Boolean),
+          ),
+        ];
+        if (parentIds.length === 0) return new Map();
+        const resolved = readMessagesByIds(paths.dbPath, parentIds);
+        const missingNumeric = parentIds.filter((pid) => !resolved.has(pid) && /^\d+$/.test(pid));
+        if (missingNumeric.length > 0) {
+          try {
+            const acct = readLocalAccountInfo(paths, settings.region);
+            const remote = await fetchMessagesByIds(paths, settings.region, missingNumeric, {
+              myUserId: acct.userId,
+            });
+            const senderIdsToResolve = [...remote.values()]
+              .filter((item) => !item.senderName && item.senderId)
+              .map((item) => item.senderId);
+            const cachedNames =
+              senderIdsToResolve.length > 0
+                ? resolveCachedEntityLabels(paths.entityLabelsPath, "sender", senderIdsToResolve)
+                : {};
+            for (const [mid, item] of remote.entries()) {
+              resolved.set(mid, {
+                ...item,
+                senderName: item.senderName || cachedNames[item.senderId] || "",
+              });
+            }
+          } catch {
+            // Keep best-effort local resolution when remote fetch fails
+          }
+        }
+        return resolved;
+      };
+
       // Route confirmed inquiry replies back to the originating session (or fallback when pre-router is disabled/bypassed/errored)
       if (
         group.matchedInquiry &&
         this.dispatchToInquiry &&
         (routedTargetAgentId === group.matchedInquiry.originAgentId || !preRouterEvaluated)
       ) {
-        const inquiryPrompt = buildInquiryReplyPrompt(group.matchedInquiry, group.msgs);
+        const incomingQuotedMap = await resolveIncomingQuotedMessages();
+        const inquiryPrompt = buildInquiryReplyPrompt(
+          group.matchedInquiry,
+          group.msgs,
+          incomingQuotedMap,
+        );
         const inqRes = await this.dispatchToInquiry({
           inquiry: group.matchedInquiry,
           prompt: inquiryPrompt,
@@ -1795,6 +1868,7 @@ export class LarkMessageBridge {
             5,
           )
         : undefined;
+      const incomingQuotedMap = group.selfCommand ? undefined : await resolveIncomingQuotedMessages();
       const prompt = group.selfCommand
         ? buildSelfCommandPrompt(
             latest,
@@ -1814,6 +1888,7 @@ export class LarkMessageBridge {
             styleSamples,
             groupState,
             group.followUpReason,
+            incomingQuotedMap,
           );
 
       const isExternalIncoming = !group.selfCommand && !group.isOwnerSelfTrigger;

@@ -67,7 +67,7 @@ const TOOLS = [
   {
     name: "lark_read_messages",
     description:
-      "只读查询指定飞书会话（或话题）的最近本地消息记录；传入 afterMsgId 可只拉取某条消息之后的后续回复。",
+      "只读查询指定飞书会话（或话题）的最近本地消息记录（含被引用原消息的 msg_id 与原文预览）；传入 afterMsgId 可只拉取某条消息之后的后续回复。",
     inputSchema: {
       type: "object",
       properties: {

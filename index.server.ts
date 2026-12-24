@@ -516,6 +516,17 @@ export default function contribute(server: PluginServerContext) {
           }).messages.map((m) => ({
             msgId: m.msgId,
             anchor: m.anchor,
+            ...(m.parentId ? { parentId: m.parentId } : {}),
+            ...(m.quotedMessage
+              ? {
+                  quotedMessage: {
+                    msgId: m.quotedMessage.msgId,
+                    senderName: m.quotedMessage.senderName || m.quotedMessage.senderId,
+                    direction: m.quotedMessage.direction,
+                    content: m.quotedMessage.content,
+                  },
+                }
+              : {}),
             senderName: m.senderName || m.senderId,
             direction: m.direction,
             content: m.content,
@@ -1052,10 +1063,14 @@ export default function contribute(server: PluginServerContext) {
               });
               if (res.messages.length === 0) return "没有更早的消息了";
               return res.messages
-                .map(
-                  (m) =>
-                    `[ts=${m.createTime} msgId=${m.msgId}] ${m.direction === "out" ? "我(主人)" : m.senderName || m.senderId}: ${m.content.slice(0, 220)}`,
-                )
+                .map((m) => {
+                  const quoteTag = m.quotedMessage
+                    ? ` [引用 msgId=${m.quotedMessage.msgId} ${m.quotedMessage.direction === "out" ? "我" : m.quotedMessage.senderName || m.quotedMessage.senderId}: 「${m.quotedMessage.content.replace(/\s+/g, " ").slice(0, 100)}」]`
+                    : m.parentId
+                      ? ` [引用 msgId=${m.parentId}]`
+                      : "";
+                  return `[ts=${m.createTime} msgId=${m.msgId}]${quoteTag} ${m.direction === "out" ? "我(主人)" : m.senderName || m.senderId}: ${m.content.slice(0, 220)}`;
+                })
                 .join("\n");
             },
             readMessageById: ({ msgId }) => {
