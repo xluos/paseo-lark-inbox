@@ -66,6 +66,7 @@ import {
 } from "./server/lark-cli";
 import { ListenerManager } from "./server/listener";
 import { expandHome, parseCsvList, readLocalAccountInfo, resolvePaths, type ResolvedPaths } from "./server/paths";
+import { isExternalFeishuHandoffPrompt } from "./server/queue-coalesce";
 import {
   appendRouterUsageRecord,
   evaluateFastPreRouterRule,
@@ -1210,20 +1211,41 @@ export default function contribute(server: PluginServerContext) {
       };
     },
     dispatchToSpecificAgent: async ({ agentId, chatId, chatName, topic, prompt, isExternalIncoming, paths }) => {
-      if (isExternalIncoming) externalTurnGuard.mark(agentId);
-      const res = await chatRouter.sendToAgentById(agentId, prompt, paths);
-      if (res.ok && isForegroundAffinityEligibleAgent(agentId)) {
-        sessionAffinity.recordInteraction({
-          chatId,
-          chatName,
-          agentId,
-          source: "routed",
-          topic,
-        });
-      } else if (!res.ok && /not found|archived|unknown agent/i.test(res.output)) {
-        sessionAffinity.removeAgent(agentId);
+      const wasRunningBeforeSend = isExternalIncoming
+        ? await chatRouter.isAgentRunning(agentId)
+        : false;
+      if (isExternalIncoming && !wasRunningBeforeSend) {
+        externalTurnGuard.mark(agentId);
       }
-      if (isExternalIncoming && !res.ok) externalTurnGuard.clear(agentId);
+      const res = await chatRouter.sendToAgentById(agentId, prompt, paths, {
+        activeTurnBehavior: "queue",
+      });
+      if (res.ok) {
+        if (isExternalIncoming) {
+          if (res.queuedBehindRunningTurn) {
+            if (!wasRunningBeforeSend) externalTurnGuard.clear(agentId);
+            externalTurnGuard.markQueued(agentId, 1 - (res.coalescedCount ?? 0));
+          } else {
+            externalTurnGuard.mark(agentId);
+          }
+        }
+        if (isForegroundAffinityEligibleAgent(agentId)) {
+          sessionAffinity.recordInteraction({
+            chatId,
+            chatName,
+            agentId,
+            source: "routed",
+            topic,
+          });
+        }
+      } else {
+        if (isExternalIncoming && !wasRunningBeforeSend) {
+          externalTurnGuard.clear(agentId);
+        }
+        if (/not found|archived|unknown agent/i.test(res.output)) {
+          sessionAffinity.removeAgent(agentId);
+        }
+      }
       return res;
     },
     onCancelInflight: ({ chatId, anchor, reason, paths }) => {
@@ -1331,13 +1353,18 @@ export default function contribute(server: PluginServerContext) {
       return { responded: false };
     },
     dispatchToChat: async (input) => {
+      const boundAgentId = getActiveBoundAgentId(input.chatId);
       const preKnownAgentId = input.isExternalIncoming
-        ? getActiveBoundAgentId(input.chatId) ||
+        ? boundAgentId ||
           (settings.sessionMode === "shared"
             ? settings.targetAgentId
             : (chatRouter.getAgentIdForChat(input.chatId) ?? ""))
         : "";
-      if (input.isExternalIncoming && preKnownAgentId) {
+      const boundWasRunning =
+        input.isExternalIncoming && boundAgentId
+          ? await chatRouter.isAgentRunning(boundAgentId)
+          : false;
+      if (input.isExternalIncoming && preKnownAgentId && !boundWasRunning) {
         externalTurnGuard.mark(preKnownAgentId);
       }
       const res = await chatRouter.sendToChat({
@@ -1349,11 +1376,18 @@ export default function contribute(server: PluginServerContext) {
       });
       if (input.isExternalIncoming) {
         if (res.ok && res.agentId) {
-          externalTurnGuard.mark(res.agentId);
-          if (preKnownAgentId && preKnownAgentId !== res.agentId) {
-            externalTurnGuard.clear(preKnownAgentId);
+          if (res.queuedBehindRunningTurn) {
+            if (preKnownAgentId && !boundWasRunning) {
+              externalTurnGuard.clear(preKnownAgentId);
+            }
+            externalTurnGuard.markQueued(res.agentId, 1 - (res.coalescedCount ?? 0));
+          } else {
+            externalTurnGuard.mark(res.agentId);
+            if (preKnownAgentId && preKnownAgentId !== res.agentId) {
+              externalTurnGuard.clear(preKnownAgentId);
+            }
           }
-        } else if (!res.ok && preKnownAgentId) {
+        } else if (!res.ok && preKnownAgentId && !boundWasRunning) {
           externalTurnGuard.clear(preKnownAgentId);
         }
       }
@@ -1634,6 +1668,30 @@ export default function contribute(server: PluginServerContext) {
         await selfCommandReactions.markDoneByGroupKey(groupKey, paths, settings.region);
       }
     },
+  });
+
+  const removeTurnBeforeHook = server.addHook("agent.turn.before", async (event) => {
+    const promoted = externalTurnGuard.promoteQueued(event.agent.id);
+    if (!promoted) return;
+    const livePaseo = chatRouter.getPaseo();
+    if (!livePaseo) return;
+    try {
+      const tl = await livePaseo.agents
+        .ref(event.agent.id)
+        .timeline.refetch({ direction: "tail", limit: 6 });
+      const entries = tl?.entries ?? [];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const item = (entries[i] as { item?: { type?: string; text?: string } }).item;
+        if (item?.type === "user_message") {
+          if (!isExternalFeishuHandoffPrompt(item.text ?? "")) {
+            externalTurnGuard.clear(event.agent.id);
+          }
+          break;
+        }
+      }
+    } catch {
+      // Fail closed (keep guard active) if timeline check fails
+    }
   });
 
   const removeTurnAfterHook = server.addHook("agent.turn.after", async (event) => {
@@ -2777,6 +2835,7 @@ export default function contribute(server: PluginServerContext) {
     removeArchiveAfterHook();
     removePermissionHook();
     removeOpenHook();
+    removeTurnBeforeHook();
     removeTurnAfterHook();
     unsubscribeSettings();
     unsubscribeStore();

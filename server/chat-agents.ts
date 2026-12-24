@@ -6,6 +6,11 @@ import type { LarkInboxSettings, PermissionMode } from "../shared/contracts";
 import { createAgentAndSendViaCli, dispatchPromptToAgent } from "./lark-cli";
 import { expandHome, type ResolvedPaths } from "./paths";
 import {
+  canCoalesceQueuedPrompt,
+  coalesceFeishuPrompts,
+  parseFeishuPromptEnvelope,
+} from "./queue-coalesce";
+import {
   appendArchivedSessionIndexToPrompt,
   buildArchivedSessionSummary,
   extractCleanTurnsFromTimeline,
@@ -216,6 +221,7 @@ export class ChatAgentRouter {
   private livePaseo: PaseoApi | null = null;
   private now: () => number;
   private maxArchivedPerChat: number;
+  private deliveryLocks = new Map<string, Promise<void>>();
 
   constructor(mapPath: string, options: ChatAgentRouterOptions = {}) {
     this.mapPath = mapPath;
@@ -451,7 +457,13 @@ export class ChatAgentRouter {
     overrideCwd?: string;
     isBoundAgentStale?: (agentId: string) => boolean;
     onStaleBoundAgent?: (chatId: string, agentId: string, reason: string) => void;
-  }): Promise<{ ok: boolean; agentId: string | null; output: string }> {
+  }): Promise<{
+    ok: boolean;
+    agentId: string | null;
+    output: string;
+    queuedBehindRunningTurn?: boolean;
+    coalescedCount?: number;
+  }> {
     const {
       chatId,
       chatName,
@@ -466,11 +478,19 @@ export class ChatAgentRouter {
     const chatBinding = settings.chatWorkspaces?.[chatId];
     const boundAgentId = chatBinding?.agentId?.trim() || "";
 
-    // Explicit per-chat bound Paseo session/agent takes highest priority
+    // Explicit per-chat bound Paseo session/agent takes highest priority (foreground session -> queue + coalesce)
     if (boundAgentId && !isBoundAgentStale?.(boundAgentId)) {
-      const sent = await this.deliverPrompt(paths, boundAgentId, prompt);
+      const sent = await this.deliverPrompt(paths, boundAgentId, prompt, {
+        activeTurnBehavior: "queue",
+      });
       if (sent.ok) {
-        return { ok: true, agentId: boundAgentId, output: sent.output };
+        return {
+          ok: true,
+          agentId: boundAgentId,
+          output: sent.output,
+          queuedBehindRunningTurn: sent.queuedBehindRunningTurn,
+          coalescedCount: sent.coalescedCount,
+        };
       }
       if (!/not found|archived|unknown agent/i.test(sent.output)) {
         return { ok: false, agentId: boundAgentId, output: sent.output };
@@ -487,7 +507,7 @@ export class ChatAgentRouter {
       trimmedOverrideCwd || desiredWorkspaceId || chatBinding?.cwd?.trim(),
     );
 
-    // Shared single-assistant mode (unless this chat has an explicit workspace/cwd binding or override)
+    // Shared single-assistant mode (dedicated assistant -> steer + queue coalesce fallback)
     if (settings.sessionMode === "shared" && !hasWorkspaceBinding) {
       if (!settings.targetAgentId) {
         return {
@@ -496,8 +516,16 @@ export class ChatAgentRouter {
           output: "尚未绑定目标飞书助手 Agent，请在设置页选择模型或创建助手",
         };
       }
-      const res = await this.deliverPrompt(paths, settings.targetAgentId, prompt);
-      return { ok: res.ok, agentId: settings.targetAgentId, output: res.output };
+      const res = await this.deliverPrompt(paths, settings.targetAgentId, prompt, {
+        activeTurnBehavior: "steer",
+      });
+      return {
+        ok: res.ok,
+        agentId: settings.targetAgentId,
+        output: res.output,
+        queuedBehindRunningTurn: res.queuedBehindRunningTurn,
+        coalescedCount: res.coalescedCount,
+      };
     }
 
     // Per-chat independent session mode (supports per-chat workspace/cwd override!)
@@ -540,14 +568,23 @@ export class ChatAgentRouter {
     let archiveReason: ArchiveReason | null = null;
 
     if (configMatches && existing && !idleExpired) {
-      const sent = await this.deliverPrompt(paths, existing.agentId, prompt);
+      // Dedicated per-chat Feishu assistant -> steer mid-turn when supported, with queue coalescing fallback
+      const sent = await this.deliverPrompt(paths, existing.agentId, prompt, {
+        activeTurnBehavior: "steer",
+      });
       if (sent.ok) {
         existing.updatedAt = nowMs;
         if (!existing.createdAt) existing.createdAt = nowMs;
         if (cleanedPreview) existing.lastUserPreview = cleanedPreview;
         if (chatName && existing.chatName !== chatName) existing.chatName = chatName;
         this.save();
-        return { ok: true, agentId: existing.agentId, output: sent.output };
+        return {
+          ok: true,
+          agentId: existing.agentId,
+          output: sent.output,
+          queuedBehindRunningTurn: sent.queuedBehindRunningTurn,
+          coalescedCount: sent.coalescedCount,
+        };
       }
       // Agent might have been deleted/archived externally; recreate cleanly below
       console.warn(
@@ -981,32 +1018,137 @@ export class ChatAgentRouter {
     }
   }
 
+  private async withAgentDeliveryLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.deliveryLocks.get(agentId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => {}).then(() => gate);
+    this.deliveryLocks.set(agentId, chained);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.deliveryLocks.get(agentId) === chained) {
+        this.deliveryLocks.delete(agentId);
+      }
+    }
+  }
+
+  async isAgentRunning(agentId: string): Promise<boolean> {
+    if (!this.livePaseo || !agentId.trim()) return false;
+    try {
+      const ref = this.livePaseo.agents.ref(agentId);
+      if (typeof ref?.refresh === "function") {
+        const refreshed = await ref.refresh().catch(() => null);
+        const status =
+          (refreshed as { agent?: { status?: string } } | null)?.agent?.status ??
+          (typeof ref.current === "function" ? ref.current()?.status : ref.status);
+        if (status) return status === "running";
+      }
+      const status = typeof ref?.current === "function" ? ref.current()?.status : ref?.status;
+      return status === "running";
+    } catch {
+      return false;
+    }
+  }
+
   async sendToAgentById(
     agentId: string,
     prompt: string,
     paths: ResolvedPaths,
-  ): Promise<{ ok: boolean; output: string }> {
-    return this.deliverPrompt(paths, agentId, prompt);
+    options: { activeTurnBehavior?: "queue" | "steer" } = {},
+  ): Promise<{
+    ok: boolean;
+    output: string;
+    queuedBehindRunningTurn?: boolean;
+    coalescedCount?: number;
+  }> {
+    return this.deliverPrompt(paths, agentId, prompt, {
+      activeTurnBehavior: options.activeTurnBehavior ?? "queue",
+    });
   }
 
   private async deliverPrompt(
     paths: ResolvedPaths,
     agentId: string,
     prompt: string,
-  ): Promise<{ ok: boolean; output: string }> {
+    options: { activeTurnBehavior?: "queue" | "steer" } = {},
+  ): Promise<{
+    ok: boolean;
+    output: string;
+    queuedBehindRunningTurn?: boolean;
+    coalescedCount?: number;
+  }> {
+    const behavior = options.activeTurnBehavior ?? "queue";
     if (this.livePaseo) {
-      try {
-        await this.livePaseo.agents.ref(agentId).send(prompt, {
-          activeTurnBehavior: "queue",
-        });
-        return { ok: true, output: "queued" };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // If agent no longer exists, don't fallback to CLI; let caller recreate
-        if (/not found|archived|unknown agent/i.test(msg)) {
-          return { ok: false, output: msg };
+      return this.withAgentDeliveryLock(agentId, async () => {
+        try {
+          const ref = this.livePaseo!.agents.ref(agentId);
+          const wasRunning = await this.isAgentRunning(agentId);
+          let finalPrompt = prompt;
+          let coalescedCount = 0;
+
+          const incomingEnvelope = parseFeishuPromptEnvelope(prompt);
+          if (
+            incomingEnvelope &&
+            typeof ref?.queue?.list === "function" &&
+            typeof ref?.queue?.withdraw === "function"
+          ) {
+            try {
+              const queueState = await ref.queue.list();
+              const matchingItems = (queueState?.items ?? [])
+                .filter((item) => canCoalesceQueuedPrompt(item.text, incomingEnvelope))
+                .sort((a, b) => a.seq - b.seq);
+              if (matchingItems.length > 0) {
+                const withdrawnTexts: string[] = [];
+                for (const item of matchingItems) {
+                  try {
+                    const wd = await ref.queue.withdraw(item.id);
+                    if (wd?.withdrawn) {
+                      withdrawnTexts.push(item.text);
+                    }
+                  } catch {
+                    // Best-effort withdraw; keep going
+                  }
+                }
+                if (withdrawnTexts.length > 0) {
+                  const merged = coalesceFeishuPrompts(withdrawnTexts, prompt);
+                  finalPrompt = merged.mergedPrompt;
+                  coalescedCount = merged.coalescedCount;
+                  console.log(
+                    `[lark-inbox] coalesced ${coalescedCount} queued prompt(s) -> ${merged.totalMessages} msg(s) for agent ${agentId} (chat=${incomingEnvelope.chatId})`,
+                  );
+                }
+              }
+            } catch (queueErr) {
+              console.warn(
+                `[lark-inbox] queue coalesce check failed for agent ${agentId}, sending standalone:`,
+                queueErr instanceof Error ? queueErr.message : String(queueErr),
+              );
+            }
+          }
+
+          await ref.send(finalPrompt, {
+            activeTurnBehavior: behavior,
+          });
+          return {
+            ok: true,
+            output: behavior === "steer" ? "steered" : "queued",
+            queuedBehindRunningTurn: wasRunning && behavior === "queue",
+            coalescedCount,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // If agent no longer exists, don't fallback to CLI; let caller recreate
+          if (/not found|archived|unknown agent/i.test(msg)) {
+            return { ok: false, output: msg };
+          }
+          return dispatchPromptToAgent(paths, agentId, prompt);
         }
-      }
+      });
     }
     return dispatchPromptToAgent(paths, agentId, prompt);
   }

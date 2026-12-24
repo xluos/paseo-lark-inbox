@@ -285,6 +285,7 @@ export const LARK_ASSISTANT_SYSTEM_PROMPT = [
 
 export class ExternalTurnGuard {
   private active = new Map<string, number>();
+  private queued = new Map<string, { count: number; updatedAt: number }>();
   private ttlMs: number;
 
   constructor(ttlMs = 15 * 60_000) {
@@ -297,10 +298,65 @@ export class ExternalTurnGuard {
     this.active.set(id, now);
   }
 
+  /**
+   * Records that an external Feishu message was queued behind a currently running turn
+   * without blocking the already-running turn. `delta` can be 0 when an incoming message
+   * coalesced into an existing queued card.
+   */
+  markQueued(agentId?: string | null, delta = 1, now = Date.now()): void {
+    const id = agentId?.trim();
+    if (!id) return;
+    const prev = this.queued.get(id);
+    const prevCount = prev && now - prev.updatedAt <= this.ttlMs ? prev.count : 0;
+    const nextCount = Math.max(1, prevCount + delta);
+    this.queued.set(id, { count: nextCount, updatedAt: now });
+  }
+
+  /**
+   * Synchronously promotes one queued external Feishu turn into the active guard when
+   * `agent.turn.before` fires. Returns true if promoted.
+   */
+  promoteQueued(agentId?: string | null, now = Date.now()): boolean {
+    const id = agentId?.trim();
+    if (!id) return false;
+    const entry = this.queued.get(id);
+    if (!entry) return false;
+    if (now - entry.updatedAt > this.ttlMs || entry.count <= 0) {
+      this.queued.delete(id);
+      return false;
+    }
+    if (entry.count <= 1) {
+      this.queued.delete(id);
+    } else {
+      this.queued.set(id, { count: entry.count - 1, updatedAt: now });
+    }
+    this.active.set(id, now);
+    return true;
+  }
+
+  hasQueued(agentId?: string | null, now = Date.now()): boolean {
+    const id = agentId?.trim();
+    if (!id) return false;
+    const entry = this.queued.get(id);
+    if (!entry) return false;
+    if (now - entry.updatedAt > this.ttlMs || entry.count <= 0) {
+      this.queued.delete(id);
+      return false;
+    }
+    return true;
+  }
+
   clear(agentId?: string | null): void {
     const id = agentId?.trim();
     if (!id) return;
     this.active.delete(id);
+  }
+
+  clearAll(agentId?: string | null): void {
+    const id = agentId?.trim();
+    if (!id) return;
+    this.active.delete(id);
+    this.queued.delete(id);
   }
 
   isActive(agentId?: string | null, now = Date.now()): boolean {
