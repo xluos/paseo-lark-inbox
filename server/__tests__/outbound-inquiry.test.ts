@@ -336,6 +336,30 @@ describe("cross-session lark_ask_chat, allowlist search, and inquiry reply backf
     assert.ok(ids.includes("dm_wang"), "allowed DM must be returned");
     assert.equal(ids.includes("g_other"), false, "non-whitelisted group must NOT be returned by default");
     assert.equal(ids.includes("dm_boss"), false, "excluded DM must NOT be returned by default");
+
+    // Empty miss on non-whitelisted group guides agent to use includeNonWhitelisted=true when owner explicitly named it
+    const missRes = await searchTool.execute(
+      { query: "无关大群", online: false, includeNonWhitelisted: false },
+      execCtx,
+    );
+    assert.match(missRes.text ?? "", /includeNonWhitelisted=true/);
+
+    // Whitespace-normalized matching works when searching non-whitelisted groups with includeNonWhitelisted=true
+    const db = new DatabaseSync(path.join(larkxHome, "messages.db"));
+    db.prepare("INSERT INTO chats (chat_id, name, chat_type, updated_at) VALUES (?, ?, ?, ?)").run(
+      "g_double_space",
+      "XAgent  方案和 Code Reveiw",
+      2,
+      "2026-12-24 15:00:00",
+    );
+    db.close();
+    const hitRes = await searchTool.execute(
+      { query: "XAgent 方案和 Code Reveiw", online: false, includeNonWhitelisted: true },
+      execCtx,
+    );
+    const hitChats = (hitRes.structuredContent as { chats: Array<{ chatId: string }> }).chats;
+    assert.equal(hitChats.some((c) => c.chatId === "g_double_space"), true);
+    assert.match(GENERAL_AGENT_LARK_HINT, /includeNonWhitelisted:\s*true/);
   });
 
   it("sends lark_ask_chat directly with signature and reply tracking even for non-whitelisted chat", async () => {

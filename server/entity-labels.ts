@@ -176,7 +176,7 @@ export function searchCachedChats(
   if (!cachePath) return [];
   const limit = Math.max(1, Math.min(options.limit ?? 30, 100));
   const filter = options.chatTypeFilter ?? "all";
-  const q = query.trim().toLowerCase();
+  const q = query.trim().toLowerCase().replace(/\s+/g, " ");
   const cache = readEntityLabelCache(cachePath);
 
   const entries = Object.entries(cache.chats)
@@ -186,7 +186,10 @@ export function searchCachedChats(
       if (filter === "group" && !isGroup) return false;
       if (filter === "p2p" && meta.chatType !== "p2p") return false;
       if (!q) return true;
-      return meta.chatName.toLowerCase().includes(q) || chatId.toLowerCase().includes(q);
+      return (
+        meta.chatName.toLowerCase().replace(/\s+/g, " ").includes(q) ||
+        chatId.toLowerCase().includes(q)
+      );
     })
     .sort((a, b) => (b[1].updatedAt || "").localeCompare(a[1].updatedAt || ""))
     .slice(0, limit);

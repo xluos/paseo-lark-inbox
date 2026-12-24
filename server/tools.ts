@@ -76,7 +76,7 @@ export const GENERAL_LARK_TOOL_NAMES = new Set([
 export const GENERAL_AGENT_LARK_HINT = [
   "飞书发消息与查群规范（由 paseo-lark-inbox 插件注入）：",
   "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、去某个群里问问题、或查飞书聊天记录时，统一使用插件提供的 `lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`、`lark_untrack_chat` 工具，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
-  "- 搜群时 `lark_search_chats` 默认只返回已配置白名单内的群聊（不在白名单的群无需再找）；如需给主人明确指定的联系人发私聊，同样先用 `lark_search_chats` 获取 `chatId`。",
+  "- 搜群时 `lark_search_chats` 默认只返回已配置白名单群和当前工作区绑定群；若主人在当前会话里明确点名了某个具体群聊或联系人（如「发到【XX群】里」），默认未搜到时可传 `includeNonWhitelisted: true`（必要时配合 `online: true`）放宽搜索并用 `lark_ask_chat` 发出（未点名具体群时不要主动搜非白名单群）。",
   "- 当聊天记录中出现 `[图片]` 或截图时，可先从 `lark_read_messages` 拿到对应消息的 `msg_id`，再调用 `lark_download_message_image` 下载到本地后直接读图查看。",
   "- 调用 `lark_ask_chat` 会直接以主人身份发送（自动附带配置的末尾署名），且发出后默认自动追踪对方回复并回流唤醒当前会话；若对方只是回「好/收到/我看下/稍等」等过渡确认、后续还会回来验收或反馈，请**不要**过早调用 `lark_untrack_chat`；只有事项彻底完结时才传 `trackReply: false` 或调用 `lark_untrack_chat` 停止追踪。群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，不要客服腔。",
   "- 若当前回合由外部飞书来信（`<feishu_messages>`）经前置路由分派到本会话，请调用 `lark_upsert_draft` 提交回复草稿（严禁在该回合直接调用 `lark_ask_chat` 外发）。",
@@ -486,7 +486,7 @@ export function createLarkAgentTools(deps: {
   const searchChatsTool = defineAgentTool({
     name: "lark_search_chats",
     description:
-      "查询可发送/可读取的飞书群聊与私聊会话，获取纯数字 chatId。默认按白名单过滤群聊（不在白名单的群不返回），并标注每个会话是否允许免确认直发。",
+      "查询可发送/可读取的飞书群聊与私聊会话，获取纯数字 chatId。默认按白名单过滤群聊；若主人明确点名了某个非白名单群或联系人，可传 includeNonWhitelisted=true 放宽搜索。",
     input: z.object({
       query: z.string().default("").describe("群名、联系人姓名或 chatId 关键词，留空列出白名单/近期会话"),
       online: z
@@ -503,7 +503,7 @@ export function createLarkAgentTools(deps: {
       const paths = resolvePaths(settings);
       const acct = readLocalAccountInfo(paths, settings.region);
       const policies = resolveAutoReplyPolicies(settings);
-      const trimmed = query.trim().toLowerCase();
+      const trimmed = query.trim().toLowerCase().replace(/\s+/g, " ");
 
       const allowChatIds = new Set([
         ...getChannelAllowChatIds(settings, "all"),
@@ -579,7 +579,7 @@ export function createLarkAgentTools(deps: {
         if (
           !skipQueryFilter &&
           trimmed &&
-          !resolvedName.toLowerCase().includes(trimmed) &&
+          !resolvedName.toLowerCase().replace(/\s+/g, " ").includes(trimmed) &&
           !chatId.toLowerCase().includes(trimmed)
         ) {
           return;
@@ -698,7 +698,7 @@ export function createLarkAgentTools(deps: {
       const text = [
         results.length > 0
           ? `可用飞书会话 (${results.length})${scopeHint}:\n${lines.join("\n")}`
-          : `未找到匹配的飞书会话${scopeHint}。${!allowAllGroups ? "若目标群不在白名单中，请勿向该群发消息，或请主人先在配置页加入白名单。" : ""}`,
+          : `未找到匹配的飞书会话${scopeHint}。${!allowAllGroups ? "若该群/联系人是主人在当前会话中明确点名要发送或查阅的，请传 includeNonWhitelisted=true（必要时配合 online=true）重新搜索；若未点名具体群，则不要向非白名单群发消息。" : ""}`,
         onlineNote,
       ]
         .filter(Boolean)

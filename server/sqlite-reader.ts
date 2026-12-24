@@ -1005,7 +1005,7 @@ export function searchLocalChatsDetailed(
   const limit = Math.max(1, Math.min(options.limit ?? 30, 60));
   const myUserId = options.myUserId?.trim() ?? "";
   const chatTypeFilter = options.chatTypeFilter ?? "all";
-  const trimmed = query.trim().toLowerCase();
+  const trimmed = query.trim().toLowerCase().replace(/\s+/g, " ");
   const db = openReadOnly(dbPath);
   try {
     // Gather chats from chats table plus any chat_id seen only in messages, resolving p2p names.
@@ -1055,7 +1055,11 @@ export function searchLocalChatsDetailed(
       const chatId = String(r.chat_id ?? "").trim();
       if (!chatId || seen.has(chatId)) continue;
       const name = String(r.resolved_name ?? "").trim() || chatId;
-      if (trimmed && !name.toLowerCase().includes(trimmed) && !chatId.toLowerCase().includes(trimmed)) {
+      if (
+        trimmed &&
+        !name.toLowerCase().replace(/\s+/g, " ").includes(trimmed) &&
+        !chatId.toLowerCase().includes(trimmed)
+      ) {
         continue;
       }
       const chatType = CHAT_TYPE_MAP[Number(r.chat_type ?? 0)] ?? "unknown";
