@@ -774,6 +774,7 @@ export class LarkMessageBridge {
     targetAgentId?: string | null;
     targetCwd?: string | null;
     cleanedSelfCommandInstruction?: string;
+    bypassed?: boolean;
     reason?: string;
   }>;
   private dispatchToSpecificAgent?: (input: {
@@ -841,6 +842,7 @@ export class LarkMessageBridge {
       targetAgentId?: string | null;
       targetCwd?: string | null;
       cleanedSelfCommandInstruction?: string;
+      bypassed?: boolean;
       reason?: string;
     }>;
     dispatchToSpecificAgent?: (input: {
@@ -1310,16 +1312,18 @@ export class LarkMessageBridge {
           isSelfChat || isSelfGroupAtMe,
           Boolean(followUpReason),
         );
-        const affinityOnlyNonWhitelistedGroup =
+        const nonWhitelistedGroupOnly =
           !selfCommand &&
-          !matchedInquiry &&
           !normalMatched &&
-          this.matchesRecentAffinityGroupCandidate(
-            settings,
-            msg,
-            isOwn,
-            Boolean(followUpReason),
-          );
+          (msg.chatType === "group" || msg.chatType === "topic_group") &&
+          (Boolean(matchedInquiry) ||
+            this.matchesRecentAffinityGroupCandidate(
+              settings,
+              msg,
+              isOwn,
+              Boolean(followUpReason),
+            ));
+        const affinityOnlyNonWhitelistedGroup = nonWhitelistedGroupOnly;
 
         if (!selfCommand && !matchedInquiry && !normalMatched && !affinityOnlyNonWhitelistedGroup) {
           if (
@@ -1620,30 +1624,9 @@ export class LarkMessageBridge {
       };
       this.recentBatches.set(baseGroupKey, batchContext);
 
-      // Route replies to an outbound cross-session inquiry straight back to the originating session!
-      if (group.matchedInquiry && this.dispatchToInquiry) {
-        const inquiryPrompt = buildInquiryReplyPrompt(group.matchedInquiry, group.msgs);
-        const inqRes = await this.dispatchToInquiry({
-          inquiry: group.matchedInquiry,
-          prompt: inquiryPrompt,
-          settings,
-          paths,
-        });
-        if (inqRes.ok) {
-          this.pendingGroups.delete(group.key);
-          console.log(
-            `[lark-inbox] routed ${group.msgs.length} inquiry reply msg(s) from ${latest.chatName || latest.chatId} -> origin agent ${group.matchedInquiry.originAgentId}`,
-          );
-          continue;
-        }
-        console.warn(
-          `[lark-inbox] routing inquiry reply to origin agent ${group.matchedInquiry.originAgentId} failed (${inqRes.output}), falling back to chat assistant`,
-        );
-      }
-
       // Check if owner already replied or reacted during debounce before running pre-router
       const shouldCheckOwner =
-        !group.selfCommand && !group.isOwnerSelfTrigger && !group.matchedInquiry && Boolean(this.checkOwnerResponded);
+        !group.selfCommand && !group.isOwnerSelfTrigger && Boolean(this.checkOwnerResponded);
       const batchMsgIds = [...new Set(batchMessages.map((m) => m.msgId).filter(Boolean))];
       const latestIncomingTs = batchMessages.reduce((max, m) => Math.max(max, m.timestamp || 0), 0);
 
@@ -1673,11 +1656,12 @@ export class LarkMessageBridge {
       }
 
       // Pre-router triage & routing:
-      // - Normal incoming messages: full triage + routing (can ignore / cancel / route_to_agent / route_to_project / route_default)
+      // - Normal incoming messages (including matchedInquiry replies): full triage + routing so casual chat / owner-active turns never flood business sessions
       // - Owner /ai & reaction triggers (group.selfCommand): route-only mode (NEVER ignore or cancel; selects best foreground session or project cwd)
       let routedTargetAgentId: string | null = null;
       let routedTargetCwd: string | null = null;
       let preRouterRan = false;
+      let preRouterEvaluated = false;
       if (!group.isOwnerSelfTrigger && this.preRoute) {
         preRouterRan = true;
         try {
@@ -1692,6 +1676,9 @@ export class LarkMessageBridge {
           });
           if (group.selfCommand && typeof pre.cleanedSelfCommandInstruction === "string") {
             group.selfCommand.instruction = pre.cleanedSelfCommandInstruction;
+          }
+          if (!pre.bypassed) {
+            preRouterEvaluated = true;
           }
           if (!group.selfCommand && pre.action === "ignore") {
             this.pendingGroups.delete(group.key);
@@ -1749,6 +1736,31 @@ export class LarkMessageBridge {
             `[lark-inbox] checkOwnerResponded (post) failed: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+      }
+
+      // Route confirmed inquiry replies back to the originating session (or fallback when pre-router is disabled/bypassed/errored)
+      if (
+        group.matchedInquiry &&
+        this.dispatchToInquiry &&
+        (routedTargetAgentId === group.matchedInquiry.originAgentId || !preRouterEvaluated)
+      ) {
+        const inquiryPrompt = buildInquiryReplyPrompt(group.matchedInquiry, group.msgs);
+        const inqRes = await this.dispatchToInquiry({
+          inquiry: group.matchedInquiry,
+          prompt: inquiryPrompt,
+          settings,
+          paths,
+        });
+        if (inqRes.ok) {
+          this.pendingGroups.delete(group.key);
+          console.log(
+            `[lark-inbox] routed ${group.msgs.length} inquiry reply msg(s) from ${latest.chatName || latest.chatId} -> origin agent ${group.matchedInquiry.originAgentId}`,
+          );
+          continue;
+        }
+        console.warn(
+          `[lark-inbox] routing inquiry reply to origin agent ${group.matchedInquiry.originAgentId} failed (${inqRes.output}), falling back to chat assistant`,
+        );
       }
 
       if (group.affinityOnlyNonWhitelistedGroup && !routedTargetAgentId) {

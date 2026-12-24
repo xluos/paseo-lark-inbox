@@ -534,13 +534,15 @@ export class OutboundInquiryStore {
     const msgTsMs = msg.createTime > 0 ? msg.createTime * 1000 : this.now();
 
     // 2. Direct P2P reply after our outbound DM inquiry:
-    //    - Within P2P_ACTIVE_WINDOW_MS (15m): allow short unquoted acknowledgements/replies.
-    //    - After 15m: require topic/content relevance so unrelated later chats are never hijacked.
+    //    - Within P2P_ACTIVE_WINDOW_MS (15m): allow short unquoted acknowledgements/replies
+    //      (unless the message explicitly quotes an unrelated message via parentId).
+    //    - After 15m (or when quoting another message): require topic/content relevance so unrelated chats are never hijacked.
     if (msg.chatType === "p2p") {
+      const quotesOtherMessage = Boolean(msg.parentId?.trim());
       const eligible = candidates.filter((inq) => {
         const elapsed = msgTsMs - (inq.repliedAt ?? inq.createdAt);
         if (msgTsMs < inq.createdAt - 5_000) return false;
-        if (elapsed <= P2P_ACTIVE_WINDOW_MS) return true;
+        if (!quotesOtherMessage && elapsed <= P2P_ACTIVE_WINDOW_MS) return true;
         return scoreInquiryRelevance(msg.content ?? "", inq) >= MIN_TOPIC_ROUTE_SCORE;
       });
       if (eligible.length === 0) return null;

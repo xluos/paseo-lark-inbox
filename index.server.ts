@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  AI_REPLY_WATERMARK,
   approveDraftRpc,
   checkAuthRpc,
   controlListenerRpc,
@@ -494,7 +495,7 @@ export default function contribute(server: PluginServerContext) {
           : null;
 
       if (!curSettings.preRouterEnabled && !explicitTarget) {
-        return { action: "route_default" };
+        return { action: "route_default", bypassed: true };
       }
       // Deterministic bypass: explicit bound foreground session for this chat (unless owner explicitly passed #target in /ai)
       const boundAgentId = !explicitTarget ? getActiveBoundAgentId(batch.chatId, curSettings) : "";
@@ -531,11 +532,19 @@ export default function contribute(server: PluginServerContext) {
             direction: m.direction,
             content: m.content,
             createTime: m.createTime,
+            isAgentSent: m.isAgentSent,
           }))
         : [];
+      const timelineByMsgId = new Map(timeline.map((m) => [m.msgId, m]));
 
       // Resolve quoted parent messages for incoming messages if any
-      const quotedMessages: Array<{ msgId: string; senderName: string; content: string }> = [];
+      const quotedMessages: Array<{
+        msgId: string;
+        senderName: string;
+        content: string;
+        direction?: "in" | "out";
+        isAgentSent?: boolean;
+      }> = [];
       if (hasDb) {
         const seenQuoted = new Set<string>();
         for (const inc of batch.messages) {
@@ -545,10 +554,19 @@ export default function contribute(server: PluginServerContext) {
           seenQuoted.add(pid);
           const parentRow = readMessageById(paths.dbPath, pid);
           if (parentRow) {
+            const tlMatch = timelineByMsgId.get(parentRow.msgId);
+            const isOut =
+              tlMatch?.direction === "out" ||
+              parentRow.direction === "out" ||
+              (Boolean(acct.userId) && parentRow.senderId === acct.userId);
             quotedMessages.push({
               msgId: parentRow.msgId,
               senderName: parentRow.senderName || parentRow.senderId,
               content: parentRow.content,
+              direction: isOut ? "out" : "in",
+              isAgentSent:
+                tlMatch?.isAgentSent ??
+                (isOut && parentRow.content.includes(AI_REPLY_WATERMARK)),
             });
           }
         }
@@ -1180,7 +1198,8 @@ export default function contribute(server: PluginServerContext) {
             `[lark-inbox] pre-router [shadow] would ${decision.action} (${decision.confidence}) in ${batch.chatName}: ${decision.reason}`,
           );
         }
-        return { action: "route_default", reason: decision.reason };
+        const bypassed = curSettings.preRouterMode !== "active" || !decision.ok;
+        return { action: "route_default", ...(bypassed ? { bypassed: true } : {}), reason: decision.reason };
       }
 
       return {

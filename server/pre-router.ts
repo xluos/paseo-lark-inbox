@@ -47,12 +47,15 @@ export interface PreRouterContextMessage {
   direction: "in" | "out";
   content: string;
   createTime: number;
+  isAgentSent?: boolean;
 }
 
 export interface PreRouterQuotedMessage {
   msgId: string;
   senderName: string;
   content: string;
+  direction?: "in" | "out";
+  isAgentSent?: boolean;
 }
 
 export interface PreRouterInput {
@@ -223,7 +226,7 @@ export function getOwnerRecentReplyGapSeconds(
 ): number | null {
   let lastOwnerSec = 0;
   for (const m of input.recentTimeline) {
-    if (m.direction !== "out") continue;
+    if (m.direction !== "out" || m.isAgentSent) continue;
     const sec = normalizeTimestampToSeconds(m.createTime);
     if (sec > lastOwnerSec) lastOwnerSec = sec;
   }
@@ -460,7 +463,7 @@ export function buildPreRouterMessages(
 - **宁可放行（route_default / route_to_agent），不要误杀重要私聊或直接 @主人的实质问题**（如报错排查、贴链接/截图/文件求查、询问需求进度/排期/方案结论、确认是否开发某范围等）。
 - **严禁误杀同一需求的补充说明**：如果当前已有进行中草稿（\`inflightDraft\`），而本次新消息是对方对**同一需求的补充细节、截图、文档链接、规则说明或追问**，**绝对禁止**选 \`cancel_inflight_and_ignore\` 或 \`ignore\`！必须放行（\`route_default\` 或 \`route_to_agent\`），让助手把补充内容合并刷新到草稿里。只有对方明确取消诉求（「没事了/解决了/不用了」）、主人已亲自回复、或群里他人已完整答完时，才可选 \`cancel_inflight_and_ignore\`。
 - **主人已亲自回复**：仔细核对「最近上下文（按时间顺序）」的时间戳、话题与发送者。如果「我(主人)」在本次待判定新消息之后已经针对同一问题/同一话题亲自回复过，应直接选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
-- **实时私聊与闲聊避让**：如果「主人活跃状态」显示主人近几分钟内正亲自在此会话中实时对话，且本次新消息只是纯随口闲聊、吐槽、附和、情绪评价，应选 \`ignore\` 且 \`confidence: "high"\`，不要打断主人亲自聊天；但如果新消息包含**图片/文件/文档链接、明确疑问句或新的修改/排查诉求**，不要当成闲聊忽略。
+- **实时私聊与闲聊避让**：如果「主人活跃状态」显示主人近几分钟内正亲自在此会话中实时对话（注意区分「我(主人)」手动发言与「我(AI代发)」），且对话已切入与具体业务/代码排查无关的日常闲聊、吐槽、聊 AI 模型/工具或情绪评价（**包括主人手动开启的闲聊话题下对方顺口接话或随口反问**，例如“你用的啥模型”“我们用的 aiden 6.1”“验收累死”“变相降薪”等），应选 \`ignore\` 且 \`confidence: "high"\`，不要打断主人亲自聊天，也**绝对不要把聊 AI 工具/模型版本号的闲聊误当成业务问题补充回流给代码会话**；只有当新消息切回具体的业务排查/需求/页面 bug（如发业务截图/录屏/文档链接、询问具体页面功能/接口状态、或提出新的修改/排查诉求）时，才放行或路由到对应业务会话。
 - **对方答复主人提问**：如果「最近上下文」显示是主人刚才主动向对方提问，而本次新消息只是对方给出的答复或确认，且没有反向向主人提问或指派新待办，**同时也不需要回流给某个前台工作会话继续推进**，才选 \`ignore\` 且 \`confidence: "high"\`。注意：如果该回复明显对应「与当前会话近期互动过的前台工作会话」正在等待的结论/验收反馈/排查结果，应选 \`route_to_agent\` 回流给该会话，不要直接忽略！
 - **纯收尾与群内无关消息**：纯寒暄收尾（如“好的”“收到”“谢谢”“ok”“👌”“嗯嗯”“高效”“是这样的”）、纯表情/点赞、群里别人在互聊与主人无关、或群里其他人已经完整解答完毕时，选 \`ignore\`（已有 inflight 时选 \`cancel_inflight_and_ignore\`）且 \`confidence: "high"\`。
 - **多会话精准路由（\`route_to_agent\`）**：
@@ -498,14 +501,25 @@ export function buildPreRouterMessages(
   if (input.quotedMessages && input.quotedMessages.length > 0) {
     lines.push("\n新消息引用的原消息:");
     for (const q of input.quotedMessages) {
-      lines.push(`- [msgId=${q.msgId}] ${q.senderName || "对方"}: ${truncateText(q.content, 240)}`);
+      const qWho =
+        q.direction === "out"
+          ? q.isAgentSent
+            ? "我(AI代发)"
+            : "我(主人)"
+          : q.senderName || "对方";
+      lines.push(`- [msgId=${q.msgId}] ${qWho}: ${truncateText(q.content, 240)}`);
     }
   }
 
   if (input.recentTimeline.length > 0) {
     lines.push("\n最近上下文（按时间顺序）:");
     for (const m of input.recentTimeline.slice(-10)) {
-      const who = m.direction === "out" ? "我(主人)" : m.senderName || "对方";
+      const who =
+        m.direction === "out"
+          ? m.isAgentSent
+            ? "我(AI代发)"
+            : "我(主人)"
+          : m.senderName || "对方";
       const meta = [
         `ts=${m.createTime}`,
         ...(m.msgId ? [`msgId=${m.msgId}`] : []),

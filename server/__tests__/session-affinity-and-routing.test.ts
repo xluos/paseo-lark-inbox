@@ -13,10 +13,12 @@ import {
 import {
   buildPreRouterMessages,
   hasIncomingMediaLinkOrQuestion,
+  isOwnerActiveRecently,
   parsePreRouterJson,
   shouldApplyPreRouterDecision,
   type PreRouterInput,
 } from "../pre-router";
+import { OutboundInquiryStore } from "../inquiries";
 import {
   buildProjectContextSummaries,
   countKeywordMatches,
@@ -586,5 +588,170 @@ describe("session-chat affinity store and multi-session routing", () => {
       shouldApplyPreRouterDecision(projHit, { mode: "active", isGroupFollowUp: false, routeOnly: true }),
       true,
     );
+  });
+
+  it("gates matchedInquiry through checkOwnerResponded and preRoute, distinguishes AI-sent vs manual owner turns, and blocks unrelated P2P quotes", async () => {
+    // 1. OutboundInquiryStore: P2P message quoting an unrelated manual message must NOT blindly match 15m window
+    const dir = createTempDir("paseo-lark-inq-gate-");
+    let nowMs = 1_700_000_000_000;
+    const inqStore = new OutboundInquiryStore(path.join(dir, "inquiries.json"), { now: () => nowMs });
+    const inq = inqStore.register({
+      originAgentId: "fg_biz_1",
+      chatId: "dm_lidan",
+      chatName: "李丹",
+      chatType: "p2p",
+      sentMsgId: "msg_ai_push_1",
+      questionText: "输入文字自动出结果加上了，推 PPE 在构建，等几分钟看下",
+      topicText: "补齐自动搜索防抖并推 PPE",
+    });
+
+    // Quoting owner's manual casual message 2m later -> must NOT match inquiry
+    assert.equal(
+      inqStore.matchIncoming({
+        chatId: "dm_lidan",
+        chatType: "p2p",
+        anchor: "",
+        rootId: "",
+        parentId: "msg_owner_manual_chatter",
+        createTime: Math.floor((nowMs + 120_000) / 1000),
+        atMeDirect: false,
+        atAll: false,
+        mentionsOthers: false,
+        content: "你现在用的啥模型",
+      }),
+      null,
+    );
+    // Unquoted message 2m later still matches inquiry candidate (then gated by pre-router in bridge)
+    assert.equal(
+      inqStore.matchIncoming({
+        chatId: "dm_lidan",
+        chatType: "p2p",
+        anchor: "",
+        rootId: "",
+        parentId: "",
+        createTime: Math.floor((nowMs + 120_000) / 1000),
+        atMeDirect: false,
+        atAll: false,
+        mentionsOthers: false,
+        content: "搜索这时候不能滑走哦",
+      })?.id,
+      inq.id,
+    );
+
+    // 2. Pre-router ignores isAgentSent when detecting live owner activity and labels AI-sent vs manual
+    const aiOnlyInput: PreRouterInput = {
+      chatId: "dm_lidan",
+      chatName: "李丹",
+      chatType: "p2p",
+      anchor: "",
+      followUpReason: null,
+      incomingMessages: [
+        { msgId: "m_in", senderId: "u_ld", senderName: "李丹", content: "这个阴影可以去了", timestamp: 1700000100, atMe: false },
+      ],
+      quotedMessages: [
+        { msgId: "m_q", senderName: "徐帅武", content: "AI实现的还是太糙了", direction: "out", isAgentSent: false },
+      ],
+      recentTimeline: [
+        { msgId: "m_ai", senderName: "徐帅武", direction: "out", content: "刚推 PPE 了", createTime: 1700000050, isAgentSent: true },
+      ],
+      inflightDraft: null,
+      candidates: [],
+    };
+    assert.equal(isOwnerActiveRecently(aiOnlyInput), false);
+    const [, userMsg] = buildPreRouterMessages(aiOnlyInput, false);
+    assert.match(userMsg.content, /我\(AI代发\): 刚推 PPE 了/);
+    assert.match(userMsg.content, /\[msgId=m_q\] 我\(主人\): AI实现的还是太糙了/);
+
+    // 3. Bridge: matchedInquiry goes through checkOwnerResponded + preRoute (never bypasses pre-router)
+    const dbPath = path.join(dir, "messages.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE chats (chat_id TEXT PRIMARY KEY, name TEXT, chat_type INTEGER, updated_at TEXT);
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT, chat_id TEXT, chat_name TEXT, chat_type INTEGER,
+        scope TEXT, anchor TEXT, root_id TEXT, parent_id TEXT,
+        sender_id TEXT, sender_name TEXT, msg_type INTEGER, msg_type_name TEXT,
+        content TEXT, content_data TEXT, position INTEGER, create_time INTEGER, direction TEXT
+      );
+      CREATE TABLE agent_sent (msg_id TEXT PRIMARY KEY, sent_at INTEGER);
+      CREATE TABLE reaction_events (id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id TEXT, user_id TEXT, reaction_type TEXT, is_cancelled INTEGER, create_time INTEGER);
+    `);
+    db.prepare("INSERT INTO chats VALUES (?, ?, ?, ?)").run("dm_lidan", "李丹", 1, "2026-12-24");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const insMsg = db.prepare(
+      "INSERT INTO messages (msg_id, chat_id, chat_name, chat_type, scope, anchor, root_id, parent_id, sender_id, sender_name, msg_type, msg_type_name, content, content_data, position, create_time, direction) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    insMsg.run("m0", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "init", "", 1, nowSec - 100, "in");
+
+    const settings = larkInboxSettings.schema.parse({
+      larkxHome: dir,
+      dmMode: "all_auto",
+      debounceSeconds: 0,
+      myDisplayNames: "徐帅武",
+      includeBots: true,
+    });
+
+    const inquiryDispatches: string[] = [];
+    const defaultDispatches: string[] = [];
+    let nextPreRoute: { action: "ignore" | "route_to_agent" | "route_default"; targetAgentId?: string | null; bypassed?: boolean } = {
+      action: "ignore",
+    };
+    let ownerResponded = false;
+
+    const bridge = new LarkMessageBridge({
+      getSettings: () => settings,
+      findPendingDraftId: () => null,
+      matchInquiry: () => inq,
+      checkOwnerResponded: () => ({ responded: ownerResponded, reason: ownerResponded ? "owner replied" : undefined }),
+      preRoute: async () => nextPreRoute,
+      dispatchToInquiry: async ({ inquiry, prompt }) => {
+        inquiryDispatches.push(`${inquiry.originAgentId}:${prompt.includes("搜索") || prompt.includes("回落") ? "ok" : "msg"}`);
+        return { ok: true, output: "ok" };
+      },
+      dispatchToChat: async ({ chatId }) => {
+        defaultDispatches.push(chatId);
+        return { ok: true, agentId: "bg_default", output: "ok" };
+      },
+      onStatusChange: () => {},
+    });
+
+    await bridge.pollOnce(true);
+
+    // 3a. Casual chatter ignored by pre-router -> MUST NOT call dispatchToInquiry or dispatchToChat
+    nextPreRoute = { action: "ignore" };
+    insMsg.run("m1", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "变相降薪，，", "", 2, nowSec, "in");
+    await bridge.pollOnce(true);
+    assert.equal(inquiryDispatches.length, 0);
+    assert.equal(defaultDispatches.length, 0);
+
+    // 3b. Business reply confirmed by pre-router -> routes via dispatchToInquiry (preserving inquiry prompt!)
+    nextPreRoute = { action: "route_to_agent", targetAgentId: "fg_biz_1" };
+    insMsg.run("m2", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "搜索这时候不能滑走哦", "", 3, nowSec + 1, "in");
+    await bridge.pollOnce(true);
+    assert.equal(inquiryDispatches.length, 1);
+    assert.equal(defaultDispatches.length, 0);
+
+    // 3c. Owner already responded during debounce -> skipped even with matchedInquiry
+    ownerResponded = true;
+    insMsg.run("m3", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "你们用的啥模型", "", 4, nowSec + 2, "in");
+    await bridge.pollOnce(true);
+    assert.equal(inquiryDispatches.length, 1);
+    ownerResponded = false;
+
+    // 3d. Pre-router bypassed (disabled/shadow/error) -> falls back to dispatchToInquiry
+    nextPreRoute = { action: "route_default", bypassed: true };
+    insMsg.run("m4", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "回落测试", "", 5, nowSec + 3, "in");
+    await bridge.pollOnce(true);
+    assert.equal(inquiryDispatches.length, 2);
+
+    // 3e. Active pre-router explicitly returns route_default (unrelated new topic) -> goes to default chat inbox, NOT originAgentId
+    nextPreRoute = { action: "route_default" };
+    insMsg.run("m5", "dm_lidan", "李丹", 1, "", "", "", "", "u_ld", "李丹", 4, "TEXT", "顺便帮我查下另一个项目的权限", "", 6, nowSec + 4, "in");
+    await bridge.pollOnce(true);
+    assert.equal(inquiryDispatches.length, 2);
+    assert.deepEqual(defaultDispatches, ["dm_lidan"]);
+
+    db.close();
   });
 });
