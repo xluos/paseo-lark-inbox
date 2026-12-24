@@ -32,6 +32,7 @@ import {
   addLarkReaction,
   downloadLarkMessageImages,
   extractInlineAtMentionNames,
+  fetchFullCardMessagesByIds,
   parseLarkOnlineSearchOutput,
   pullSelfReactionsForMessages,
   queryChatMetaBatch,
@@ -411,6 +412,7 @@ export function createLarkAgentTools(deps: {
   addReaction?: typeof addLarkReaction;
   pullSelfReactions?: typeof pullSelfReactionsForMessages;
   downloadMessageImages?: typeof downloadLarkMessageImages;
+  hydrateCardMessages?: typeof fetchFullCardMessagesByIds;
   onSelfCommandDone?: (info: { groupKey: string; selfCommandMsgId?: string }) => Promise<void> | void;
   onOutboundChatSent?: (info: {
     agentId: string;
@@ -430,6 +432,8 @@ export function createLarkAgentTools(deps: {
   const addReactionFn = deps.addReaction ?? addLarkReaction;
   const pullSelfReactionsFn = deps.pullSelfReactions ?? pullSelfReactionsForMessages;
   const downloadMessageImagesFn = deps.downloadMessageImages ?? downloadLarkMessageImages;
+  const hydrateCardMessagesFn = deps.hydrateCardMessages ?? fetchFullCardMessagesByIds;
+  const hydratedCardCache = new Map<string, string>();
   const resolvedChatCache = new Map<
     string,
     { chatName: string; chatType: "p2p" | "group" | "topic_group" | "unknown" }
@@ -453,20 +457,47 @@ export function createLarkAgentTools(deps: {
       const trimmedAfter = afterMsgId?.trim() || "";
       const fetchLimit = trimmedAfter ? Math.min(100, Math.max(limit * 2, 50)) : limit;
       const fetched = readRecentMessages(paths.dbPath, chatId, fetchLimit, anchor);
-      let messages = fetched;
+      let sliced = fetched;
       if (trimmedAfter) {
         const idx = fetched.findIndex((m) => m.msgId === trimmedAfter);
         if (idx >= 0) {
-          messages = fetched.slice(idx + 1, idx + 1 + limit);
+          sliced = fetched.slice(idx + 1, idx + 1 + limit);
         } else if (/^\d+$/.test(trimmedAfter)) {
           const afterBig = BigInt(trimmedAfter);
-          messages = fetched
+          sliced = fetched
             .filter((m) => /^\d+$/.test(m.msgId) && BigInt(m.msgId) > afterBig)
             .slice(-limit);
         } else {
-          messages = [];
+          sliced = [];
         }
       }
+
+      const toHydrate: string[] = [];
+      for (const m of sliced) {
+        if (m.needsCardHydration && /^\d+$/.test(m.msgId) && !hydratedCardCache.has(m.msgId)) {
+          toHydrate.push(m.msgId);
+        }
+      }
+      if (toHydrate.length > 0) {
+        try {
+          const hydrated = await hydrateCardMessagesFn(paths, settings.region, toHydrate);
+          for (const [mid, fullContent] of hydrated.entries()) {
+            if (hydratedCardCache.size >= 500) {
+              const oldestKey = hydratedCardCache.keys().next().value;
+              if (oldestKey !== undefined) hydratedCardCache.delete(oldestKey);
+            }
+            hydratedCardCache.set(mid, fullContent);
+          }
+        } catch {
+          // Keep best-effort local fallback content when remote hydration fails
+        }
+      }
+
+      const messages = sliced.map(({ needsCardHydration: _needsHydration, ...rest }) => {
+        const hydrated = hydratedCardCache.get(rest.msgId);
+        return hydrated ? { ...rest, content: hydrated } : rest;
+      });
+
       const callerAgentId = ctx?.agent?.id?.trim();
       if (callerAgentId && messages.length > 0 && deps.onChatRead) {
         const acct = readLocalAccountInfo(paths, settings.region);

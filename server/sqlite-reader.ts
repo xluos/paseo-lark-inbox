@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { ChatType, ReplyMode } from "../shared/contracts";
+import { formatStoredMessageContent } from "./card-text";
 
 const CHAT_TYPE_MAP: Record<number, ChatType> = {
   1: "p2p",
@@ -456,8 +457,10 @@ export function queryNewRows(
     const rows: RawLarkMessage[] = rawRows.map((r) => {
       const chatTypeNum = Number(r.chat_type ?? 0);
       const chatId = String(r.chat_id ?? "");
-      const content = String(r.content ?? "");
+      const rawContent = String(r.content ?? "");
       const contentData = String(r.content_data ?? "");
+      const msgType = Number(r.msg_type ?? 0);
+      const content = formatStoredMessageContent(rawContent, contentData, msgType).content;
       const chatName = String(r.resolved_chat_name || r.chat_name || "");
       const mention = detectAtMention(content, contentData, effectiveNames, myUserId);
       const baseChatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
@@ -476,7 +479,7 @@ export function queryNewRows(
         parentId: String(r.parent_id || ""),
         senderId: String(r.sender_id || ""),
         senderName: String(r.sender_name || ""),
-        msgType: Number(r.msg_type ?? 0),
+        msgType,
         msgTypeName: String(r.msg_type_name || ""),
         content,
         contentData,
@@ -565,15 +568,14 @@ export function readRecentMessages(
   anchor: string;
   position: number;
   inThread: boolean;
+  msgType: number;
+  needsCardHydration: boolean;
 }> {
   if (!existsSync(dbPath)) return [];
   const capped = Math.max(1, Math.min(limit, 100));
   const db = openReadOnly(dbPath);
   try {
-    const queryRows = (withPosition: boolean): Array<Record<string, unknown>> => {
-      const cols = withPosition
-        ? "msg_id, sender_id, sender_name, direction, content, create_time, anchor, position"
-        : "msg_id, sender_id, sender_name, direction, content, create_time, anchor";
+    const queryRows = (cols: string): Array<Record<string, unknown>> => {
       const sql = anchor
         ? `SELECT ${cols}
            FROM messages
@@ -593,25 +595,37 @@ export function readRecentMessages(
     };
     let rows: Array<Record<string, unknown>>;
     try {
-      rows = queryRows(true);
+      rows = queryRows(
+        "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, position",
+      );
     } catch {
-      rows = queryRows(false);
+      try {
+        rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor, position");
+      } catch {
+        rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor");
+      }
     }
     const isTopicGroup = queryTopicGroupChatIdsInDb(db, [chatId]).has(chatId);
 
     return rows.reverse().map((r) => {
       const msgAnchor = String(r.anchor ?? "");
       const position = Number(r.position ?? 0);
+      const msgType = Number(r.msg_type ?? 0);
+      const rawContent = String(r.content ?? "");
+      const contentData = String(r.content_data ?? "");
+      const formatted = formatStoredMessageContent(rawContent, contentData, msgType);
       return {
         msgId: String(r.msg_id ?? ""),
         senderId: String(r.sender_id ?? ""),
         senderName: String(r.sender_name ?? ""),
         direction: String(r.direction ?? "in"),
-        content: String(r.content ?? ""),
+        content: formatted.content,
         createTime: Number(r.create_time ?? 0),
         anchor: msgAnchor,
         position,
         inThread: Boolean(msgAnchor) && (isTopicGroup || position < 0),
+        msgType,
+        needsCardHydration: formatted.needsRemoteHydration,
       };
     });
   } finally {
@@ -713,8 +727,10 @@ export function readChatTimeline(
     const messages = sliced.map((r) => {
       const msgId = String(r.msg_id ?? "");
       const senderId = String(r.sender_id ?? "");
-      const content = String(r.content ?? "");
+      const rawContent = String(r.content ?? "");
       const contentData = String(r.content_data ?? "");
+      const msgType = Number(r.msg_type ?? 0);
+      const content = formatStoredMessageContent(rawContent, contentData, msgType).content;
       const rawDir = String(r.direction ?? "in");
       const direction: "in" | "out" =
         rawDir === "out" || (Boolean(myUserId) && senderId === myUserId) ? "out" : "in";
@@ -727,7 +743,7 @@ export function readChatTimeline(
         content,
         createTime: Number(r.create_time ?? 0),
         anchor: String(r.anchor ?? ""),
-        msgType: Number(r.msg_type ?? 0),
+        msgType,
         isAgentSent: agentSentIds.has(msgId),
         atMe:
           direction === "in" &&
@@ -1574,8 +1590,10 @@ export function readRawMessageById(
     ) {
       chatType = "topic_group";
     }
-    const content = String(r.content ?? "");
+    const rawContent = String(r.content ?? "");
     const contentData = String(r.content_data ?? "");
+    const msgType = Number(r.msg_type ?? 0);
+    const content = formatStoredMessageContent(rawContent, contentData, msgType).content;
     const mention = detectAtMention(content, contentData, myNames, myUserId);
     const mentionsOthers = mention.hasMentionMeta && !mention.atMeDirect && !mention.atAll;
 
@@ -1592,7 +1610,7 @@ export function readRawMessageById(
       parentId: String(r.parent_id ?? ""),
       senderId: String(r.sender_id ?? ""),
       senderName: String(r.sender_name ?? ""),
-      msgType: Number(r.msg_type ?? 0),
+      msgType,
       msgTypeName: String(r.msg_type_name ?? ""),
       content,
       contentData,

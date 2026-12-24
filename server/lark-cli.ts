@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { AI_REPLY_WATERMARK, type ChatType, type ReplyMode } from "../shared/contracts";
+import { extractCardTextFromJsonCard } from "./card-text";
 import {
   findCachedSendersByNames,
   upsertCachedChats,
@@ -1166,4 +1167,96 @@ export async function stopAgentViaCli(
     ok: false,
     output: res.stderr || res.stdout || `paseo agent stop exited with code ${res.code}`,
   };
+}
+
+const HYDRATE_CARDS_PY = [
+  "import base64, json, sys",
+  "from larkx.auth import LarkAuth",
+  "from larkx.client import LarkClient",
+  "from larkx.proto import decoders",
+  "ids = [str(x).strip() for x in json.loads(sys.argv[1]) if str(x).strip()]",
+  "if not ids:",
+  "    print('{}')",
+  "    raise SystemExit(0)",
+  "client = LarkClient(LarkAuth())",
+  "resp = client.api('messages.PullMessagesByIdsRequest', {'messageIds': ids}) or {}",
+  "msgs = resp.get('messages') or {}",
+  "out = {}",
+  "for mid in ids:",
+  "    m = msgs.get(mid)",
+  "    if not m:",
+  "        continue",
+  "    raw = m.get('content')",
+  "    if isinstance(raw, str):",
+  "        try:",
+  "            raw = base64.b64decode(raw)",
+  "        except Exception:",
+  "            raw = b''",
+  "    if not isinstance(raw, (bytes, bytearray)) or not raw:",
+  "        continue",
+  "    mtype = decoders.enum_to_int(m.get('type', 14))",
+  "    summary, data = decoders.decode_message_content(mtype, bytes(raw))",
+  "    hdr = (data or {}).get('cardHeader') or {}",
+  "    out[mid] = {",
+  "        'content': summary or '',",
+  "        'title': str(hdr.get('title') or hdr.get('mainTitle') or ''),",
+  "        'cardDesc': str((data or {}).get('cardDesc') or ''),",
+  "        'jsonCard': str((data or {}).get('jsonCard') or ''),",
+  "    }",
+  "print(json.dumps(out, ensure_ascii=False))",
+].join("\n");
+
+/**
+ * Batch-fetches full CardContent payloads from Feishu via PullMessagesByIdsRequest (read-only)
+ * for historical SQLite rows whose local content/content_data was truncated or missing jsonCard.
+ */
+export async function fetchFullCardMessagesByIds(
+  paths: ResolvedPaths,
+  region: string,
+  msgIds: string[],
+): Promise<Map<string, string>> {
+  const uniqueIds = [...new Set(msgIds.map((id) => id.trim()).filter((id) => /^\d+$/.test(id)))];
+  const result = new Map<string, string>();
+  if (uniqueIds.length === 0 || !existsSync(paths.pythonBin)) return result;
+
+  for (let i = 0; i < uniqueIds.length; i += 20) {
+    const chunk = uniqueIds.slice(i, i + 20);
+    const res = await runProcess(
+      paths.pythonBin,
+      ["-c", HYDRATE_CARDS_PY, JSON.stringify(chunk)],
+      {
+        cwd: paths.larkxDir,
+        timeoutMs: 15_000,
+        env: {
+          LARKX_HOME: paths.larkxHome,
+          LARKX_REGION: region,
+        },
+      },
+    );
+    if (res.code !== 0 || !res.stdout) continue;
+    try {
+      const parsed = JSON.parse(res.stdout) as Record<
+        string,
+        { content?: string; title?: string; cardDesc?: string; jsonCard?: string }
+      >;
+      if (!parsed || typeof parsed !== "object") continue;
+      for (const [mid, item] of Object.entries(parsed)) {
+        if (!item || typeof item !== "object") continue;
+        const jsonCard = typeof item.jsonCard === "string" ? item.jsonCard : "";
+        const extracted = jsonCard
+          ? extractCardTextFromJsonCard(jsonCard, {
+              title: item.title,
+              cardDesc: item.cardDesc,
+            })
+          : null;
+        const finalContent = extracted || (typeof item.content === "string" ? item.content.trim() : "");
+        if (finalContent) {
+          result.set(mid, finalContent);
+        }
+      }
+    } catch {
+      // Ignore malformed stdout and keep best-effort local fallback
+    }
+  }
+  return result;
 }
