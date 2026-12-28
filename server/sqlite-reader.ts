@@ -95,16 +95,34 @@ export function isTopicGroupChat(dbPath: string, chatId: string): boolean {
 }
 
 /**
- * In Feishu normal groups (chat_type=2), replies sent inside a group thread (isReplyInThread=true,
- * threadMessageType=2) do not occupy a main-timeline slot and carry a negative position (-3).
- * Ordinary top-level quoted replies carry a positive position (> 0).
+ * Normalize the effective thread anchor for a message:
+ * - Topic groups and normal group threads carry an explicit `anchor`.
+ * - In Feishu P2P chats (chat_type=1), in-thread replies carry `position < 0` and `root_id`
+ *   while LarkAgentX leaves `scope='chat'` and `anchor=''`.
+ */
+export function resolveEffectiveAnchor(
+  msg: Pick<RawLarkMessage, "chatType" | "anchor" | "position"> & { rootId?: string },
+): string {
+  const explicit = (msg.anchor || "").trim();
+  if (explicit) return explicit;
+  if ((msg.chatType === "p2p" || msg.chatType === "group") && msg.position < 0) {
+    return (msg.rootId || "").trim();
+  }
+  return "";
+}
+
+/**
+ * In Feishu normal groups (chat_type=2) and P2P chats (chat_type=1), replies sent inside a thread
+ * (isReplyInThread=true, threadMessageType=2) do not occupy a main-timeline slot and carry a
+ * negative position (-3). Ordinary top-level quoted replies carry a positive position (> 0).
  */
 export function isMessageInThread(
-  msg: Pick<RawLarkMessage, "chatType" | "anchor" | "position">,
+  msg: Pick<RawLarkMessage, "chatType" | "anchor" | "position"> & { rootId?: string },
 ): boolean {
-  if (!msg.anchor) return false;
+  const effectiveAnchor = resolveEffectiveAnchor(msg);
+  if (!effectiveAnchor) return false;
   if (msg.chatType === "topic_group") return true;
-  return msg.chatType === "group" && msg.position < 0;
+  return (msg.chatType === "group" || msg.chatType === "p2p") && msg.position < 0;
 }
 
 export function hasExistingGroupThread(
@@ -120,10 +138,10 @@ export function hasExistingGroupThread(
     const row = db
       .prepare(
         `SELECT 1 FROM messages
-         WHERE chat_id = ? AND anchor = ? AND position < 0
+         WHERE chat_id = ? AND (anchor = ? OR root_id = ?) AND position < 0
          LIMIT 1`,
       )
-      .get(cid, root);
+      .get(cid, root, root);
     return Boolean(row);
   } catch {
     return false;
@@ -193,7 +211,7 @@ export function readMessageThreadInfo(
     const chatTypeNum = Number(r.chat_type ?? 0);
     const scope = String(r.scope ?? "chat");
     const rootId = String(r.root_id ?? "");
-    const anchor = String(r.anchor ?? "");
+    const rawAnchor = String(r.anchor ?? "");
     const position = Number(r.position ?? 0);
     let chatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
     if (
@@ -202,11 +220,12 @@ export function readMessageThreadInfo(
     ) {
       chatType = "topic_group";
     }
+    const anchor = resolveEffectiveAnchor({ chatType, anchor: rawAnchor, rootId, position });
     return {
       chatId,
       chatType,
       anchor,
-      inThread: isMessageInThread({ chatType, anchor, position }),
+      inThread: isMessageInThread({ chatType, anchor, rootId, position }),
     };
   } catch {
     return null;
@@ -466,6 +485,14 @@ export function queryNewRows(
       const baseChatType: ChatType = CHAT_TYPE_MAP[chatTypeNum] ?? "unknown";
       const chatType: ChatType =
         baseChatType === "group" && topicGroupChats.has(chatId) ? "topic_group" : baseChatType;
+      const rootId = String(r.root_id || "");
+      const position = Number(r.position ?? 0);
+      const anchor = resolveEffectiveAnchor({
+        chatType,
+        anchor: String(r.anchor || ""),
+        rootId,
+        position,
+      });
       return {
         id: Number(r.id ?? 0),
         msgId: String(r.msg_id ?? ""),
@@ -474,8 +501,8 @@ export function queryNewRows(
         chatTypeNum,
         chatType,
         scope: String(r.scope || "chat"),
-        anchor: String(r.anchor || ""),
-        rootId: String(r.root_id || ""),
+        anchor,
+        rootId,
         parentId: String(r.parent_id || ""),
         senderId: String(r.sender_id || ""),
         senderName: String(r.sender_name || ""),
@@ -483,7 +510,7 @@ export function queryNewRows(
         msgTypeName: String(r.msg_type_name || ""),
         content,
         contentData,
-        position: Number(r.position ?? 0),
+        position,
         createTime: Number(r.create_time ?? 0),
         direction: String(r.direction || "in"),
         atMe: mention.atMeDirect || (mention.hasMentionMeta && mention.atAll),
@@ -622,7 +649,7 @@ export function readRecentMessages(
       const sql = anchor
         ? `SELECT ${cols}
            FROM messages
-           WHERE chat_id = ? AND (anchor = ? OR msg_id = ?)
+           WHERE chat_id = ? AND (anchor = ? OR root_id = ? OR msg_id = ?)
            ORDER BY create_time DESC, id DESC
            LIMIT ?`
         : `SELECT ${cols}
@@ -632,32 +659,38 @@ export function readRecentMessages(
            LIMIT ?`;
       return (
         anchor
-          ? db.prepare(sql).all(chatId, anchor, anchor, capped)
+          ? db.prepare(sql).all(chatId, anchor, anchor, anchor, capped)
           : db.prepare(sql).all(chatId, capped)
       ) as Array<Record<string, unknown>>;
     };
     let rows: Array<Record<string, unknown>>;
     try {
       rows = queryRows(
-        "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, parent_id, position",
+        "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, root_id, parent_id, position",
       );
     } catch {
       try {
         rows = queryRows(
-          "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, position",
+          "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, parent_id, position",
         );
       } catch {
         try {
           rows = queryRows(
-            "msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id, position",
+            "msg_id, sender_id, sender_name, direction, content, content_data, msg_type, create_time, anchor, position",
           );
         } catch {
           try {
             rows = queryRows(
-              "msg_id, sender_id, sender_name, direction, content, create_time, anchor, position",
+              "msg_id, sender_id, sender_name, direction, content, create_time, anchor, parent_id, position",
             );
           } catch {
-            rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor");
+            try {
+              rows = queryRows(
+                "msg_id, sender_id, sender_name, direction, content, create_time, anchor, position",
+              );
+            } catch {
+              rows = queryRows("msg_id, sender_id, sender_name, direction, content, create_time, anchor");
+            }
           }
         }
       }
@@ -673,11 +706,13 @@ export function readRecentMessages(
 
     return rows.reverse().map((r) => {
       const msgId = String(r.msg_id ?? "");
-      const msgAnchor = String(r.anchor ?? "");
+      const rawAnchor = String(r.anchor ?? "");
+      const rawRootId = typeof r.root_id === "string" ? r.root_id.trim() : "";
       const rawParentId = typeof r.parent_id === "string" ? r.parent_id.trim() : "";
       const parentId = rawParentId && rawParentId !== msgId ? rawParentId : "";
       const quotedMessage = parentId ? quotedMap.get(parentId) : undefined;
       const position = Number(r.position ?? 0);
+      const msgAnchor = rawAnchor || (position < 0 ? rawRootId : "");
       const msgType = Number(r.msg_type ?? 0);
       const rawContent = String(r.content ?? "");
       const contentData = String(r.content_data ?? "");
@@ -771,7 +806,7 @@ export function readChatTimeline(
     let rawRows: Array<Record<string, unknown>>;
     try {
       rawRows = queryTimelineRows(
-        "id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, parent_id, msg_type, position",
+        "id, msg_id, sender_id, sender_name, direction, content, content_data, create_time, anchor, root_id, parent_id, msg_type, position",
       );
     } catch {
       rawRows = queryTimelineRows(
@@ -845,6 +880,9 @@ export function readChatTimeline(
             createTime: quotedRaw.createTime,
           }
         : undefined;
+      const rawAnchor = String(r.anchor ?? "");
+      const rawRootId = typeof r.root_id === "string" ? r.root_id.trim() : "";
+      const position = Number(r.position ?? 0);
       return {
         id: Number(r.id ?? 0),
         msgId,
@@ -853,7 +891,7 @@ export function readChatTimeline(
         direction,
         content,
         createTime: Number(r.create_time ?? 0),
-        anchor: String(r.anchor ?? ""),
+        anchor: rawAnchor || (position < 0 ? rawRootId : ""),
         ...(parentId ? { parentId } : {}),
         ...(quotedMessage ? { quotedMessage } : {}),
         msgType,
@@ -1719,6 +1757,14 @@ export function readRawMessageById(
     const mention = detectAtMention(content, contentData, myNames, myUserId);
     const mentionsOthers = mention.hasMentionMeta && !mention.atMeDirect && !mention.atAll;
 
+    const position = Number(r.position ?? 0);
+    const anchor = resolveEffectiveAnchor({
+      chatType,
+      anchor: String(r.anchor ?? ""),
+      rootId,
+      position,
+    });
+
     return {
       id: Number(r.id ?? 0),
       msgId: String(r.msg_id ?? ""),
@@ -1727,7 +1773,7 @@ export function readRawMessageById(
       chatTypeNum,
       chatType,
       scope,
-      anchor: String(r.anchor ?? ""),
+      anchor,
       rootId,
       parentId: String(r.parent_id ?? ""),
       senderId: String(r.sender_id ?? ""),
@@ -1736,7 +1782,7 @@ export function readRawMessageById(
       msgTypeName: String(r.msg_type_name ?? ""),
       content,
       contentData,
-      position: Number(r.position ?? 0),
+      position,
       createTime: Number(r.create_time ?? 0),
       direction: String(r.direction ?? "in"),
       atMe: mention.atMeDirect || mention.atAll,
@@ -1790,8 +1836,8 @@ export function readSurroundingMessages(
     const targetTime = Number(targetRow.create_time ?? 0);
     const targetPos = Number(targetRow.position ?? 0);
     const anchorTrimmed = anchor.trim();
-    const anchorClause = anchorTrimmed ? "AND anchor = ?" : "";
-    const anchorArgs = anchorTrimmed ? [anchorTrimmed] : [];
+    const anchorClause = anchorTrimmed ? "AND (anchor = ? OR root_id = ? OR msg_id = ?)" : "";
+    const anchorArgs = anchorTrimmed ? [anchorTrimmed, anchorTrimmed, anchorTrimmed] : [];
 
     // Prefer position when available; fall back to (create_time, id)
     const beforeSql =

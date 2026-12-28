@@ -1135,14 +1135,29 @@ export function createLarkAgentTools(deps: {
             ? recent.chatType
             : (dbMeta?.chatType ?? "unknown");
       const latestMsgId = input.latestMsgId?.trim() || recent?.latestMsgId || "";
-      const replyMode = input.replyMode ?? recent?.recommendedReplyMode ?? settings.replyMode;
+      let effectiveAnchor = input.anchor.trim();
+      let replyMode = input.replyMode ?? recent?.recommendedReplyMode ?? settings.replyMode;
+      // If replying to a message that already lives inside an existing Feishu thread
+      // (P2P thread, normal-group thread, or topic_group), keep the reply inside that thread
+      // when replyInTopic is enabled even if the caller passed quote/direct or omitted anchor.
+      if (settings.replyInTopic && latestMsgId) {
+        const targetInfo = readMessageThreadInfo(paths.dbPath, latestMsgId);
+        if (targetInfo?.inThread && targetInfo.anchor) {
+          if (!effectiveAnchor) {
+            effectiveAnchor = targetInfo.anchor;
+          }
+          if (replyMode !== "thread") {
+            replyMode = "thread";
+          }
+        }
+      }
       let messages = recent?.messages ?? [];
       if (messages.length === 0) {
         const fallback = readRecentMessages(
           paths.dbPath,
           input.chatId,
           5,
-          input.anchor || undefined,
+          effectiveAnchor || undefined,
         ).filter((m) => m.direction === "in");
         messages = fallback.slice(-3).map((m) => ({
           msgId: m.msgId,
@@ -1171,14 +1186,14 @@ export function createLarkAgentTools(deps: {
         normalizedDecision === "handoff_ack" || normalizedDecision === "need_human";
 
       // Guard 1: Owner cancelled this processing draft in Inbox while AI was investigating
-      if (latestMsgId && deps.store.wasCancelledForBatch(input.chatId, input.anchor, latestMsgId)) {
+      if (latestMsgId && deps.store.wasCancelledForBatch(input.chatId, effectiveAnchor, latestMsgId)) {
         return {
           text: "主人在排查期间已在收件箱取消本次草稿，已跳过提交与自动回复。",
           structuredContent: { status: "cancelled_by_owner", chatId: input.chatId },
         };
       }
 
-      const existingActive = deps.store.findActiveByGroup(input.chatId, input.anchor);
+      const existingActive = deps.store.findActiveByGroup(input.chatId, effectiveAnchor);
       const isSelfCommand = Boolean(recent?.isSelfCommand || existingActive?.isSelfCommand);
 
       // Guard 2: Owner already replied manually in Feishu after incoming message arrived
@@ -1190,13 +1205,13 @@ export function createLarkAgentTools(deps: {
           chatId: input.chatId,
           afterCreateTime: latestIncomingTs,
           myUserId: acct.userId,
-          anchor: input.anchor,
+          anchor: effectiveAnchor,
           excludeMsgIds: messages.map((m) => m.msgId),
         });
         if (manualCheck.replied) {
           deps.store.dismissProcessingByGroup(
             input.chatId,
-            input.anchor,
+            effectiveAnchor,
             "检测到你已在飞书手动回复，已自动取消本次草稿",
           );
           return {
@@ -1235,7 +1250,7 @@ export function createLarkAgentTools(deps: {
             if (firstHit) {
               deps.store.dismissProcessingByGroup(
                 input.chatId,
-                input.anchor,
+                effectiveAnchor,
                 `检测到你已在飞书贴表情回应（${firstHit.reactionType}），已自动取消本次草稿`,
               );
               return {
@@ -1256,7 +1271,7 @@ export function createLarkAgentTools(deps: {
         chatId: input.chatId,
         chatName,
         chatType,
-        anchor: input.anchor,
+        anchor: effectiveAnchor,
         latestMsgId,
         replyMode,
         messages,
@@ -1500,13 +1515,13 @@ export function createLarkAgentTools(deps: {
       anchor: z
         .string()
         .default("")
-        .describe("可选：话题群（topic_group）或普通群已有话题的根消息 ID（仅 replyMode=thread 时生效）"),
+        .describe("可选：话题群（topic_group）或普通群/私聊已有话题的根消息 ID（仅 replyMode=thread 时生效）"),
       quoteMsgId: z
         .string()
         .optional()
         .describe("可选：要引用回复的目标消息 msg_id（普通群顶层消息/私聊用 replyMode=quote 时传入）"),
       replyMode: ReplyModeSchema.default("direct").describe(
-        "发送方式：direct（直接发）| quote（主会话引用某条消息，配合 quoteMsgId）| thread（话题回复：用于话题群 topic_group 或普通群里已有话题的续回；普通群若该 anchor 尚未建话题会自动降级为 quote）",
+        "发送方式：direct（直接发）| quote（主会话引用某条消息，配合 quoteMsgId）| thread（话题回复：用于话题群 topic_group 或普通群/私聊里已有话题的续回；普通群若该 anchor 尚未建话题会自动降级为 quote）",
       ),
       trackReply: z
         .boolean()

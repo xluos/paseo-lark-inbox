@@ -472,4 +472,219 @@ describe("group thread continuation vs ordinary quote protection", () => {
       quoteMsgId: "m_root_quote",
     });
   });
+
+  it("continues P2P threads (chat_type=1, anchor='', root_id!=null, position<0) in bridge, lark_ask_chat, lark_upsert_draft, and lark_read_messages", async () => {
+    const dir = createTempDir();
+    const dbPath = createMessagesDb(dir);
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO chats (chat_id, name, chat_type, updated_at) VALUES (?, ?, ?, ?)").run(
+      "p2p_liang",
+      "梁嘉成",
+      1,
+      "2026-12-28 16:55:00",
+    );
+    const insMsg = db.prepare(`
+      INSERT INTO messages (
+        msg_id, chat_id, chat_name, chat_type, scope, anchor, root_id, parent_id,
+        sender_id, sender_name, msg_type, msg_type_name, content, content_data,
+        position, create_time, direction
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    // Root message sent by owner in P2P
+    insMsg.run(
+      "m_p2p_root",
+      "p2p_liang",
+      "梁嘉成",
+      1,
+      "chat",
+      "",
+      "",
+      "",
+      "owner_1",
+      "徐帅武",
+      4,
+      "TEXT",
+      "ci一直卡在 build_cache阶段 看下能不能跳过",
+      "{}",
+      169,
+      1798447500,
+      "out",
+    );
+    // Peer replies INSIDE the P2P thread: LarkAgentX stores scope='chat', anchor='', root_id=m_p2p_root, position=-3
+    insMsg.run(
+      "m_p2p_thread_reply",
+      "p2p_liang",
+      "梁嘉成",
+      1,
+      "chat",
+      "",
+      "m_p2p_root",
+      "m_p2p_root",
+      "peer_liang",
+      "梁嘉成",
+      4,
+      "TEXT",
+      "查了 MR !4557，如果你本地跑过 go test 可以先在下面补一句结果",
+      "{}",
+      -3,
+      1798448061,
+      "in",
+    );
+    // Ordinary top-level P2P quote reply (position > 0, NOT in thread)
+    insMsg.run(
+      "m_p2p_ordinary_quote",
+      "p2p_liang",
+      "梁嘉成",
+      1,
+      "chat",
+      "",
+      "m_p2p_root",
+      "m_p2p_root",
+      "peer_liang",
+      "梁嘉成",
+      4,
+      "TEXT",
+      "好的",
+      "{}",
+      170,
+      1798448100,
+      "in",
+    );
+    db.close();
+
+    assert.equal(hasExistingGroupThread(dbPath, "p2p_liang", "m_p2p_root"), true);
+
+    const batch = queryNewRows(dbPath, 0, "owner_1", new Set(["徐帅武"]), 100);
+    const p2pThreadReply = batch.rows.find((r) => r.msgId === "m_p2p_thread_reply")!;
+    const p2pOrdinaryQuote = batch.rows.find((r) => r.msgId === "m_p2p_ordinary_quote")!;
+    assert.equal(p2pThreadReply.chatType, "p2p");
+    assert.equal(p2pThreadReply.anchor, "m_p2p_root");
+    assert.equal(isMessageInThread(p2pThreadReply), true);
+    assert.equal(p2pOrdinaryQuote.anchor, "");
+    assert.equal(isMessageInThread(p2pOrdinaryQuote), false);
+
+    assert.deepEqual(readMessageThreadInfo(dbPath, "m_p2p_thread_reply"), {
+      chatId: "p2p_liang",
+      chatType: "p2p",
+      anchor: "m_p2p_root",
+      inThread: true,
+    });
+    assert.deepEqual(readMessageThreadInfo(dbPath, "m_p2p_ordinary_quote"), {
+      chatId: "p2p_liang",
+      chatType: "p2p",
+      anchor: "",
+      inThread: false,
+    });
+
+    const settings = larkInboxSettings.schema.parse({
+      larkxHome: dir,
+      replyMode: "quote",
+      replyInTopic: true,
+      dmMode: "all_auto",
+      autoReplyEnabled: true,
+      autoReplyScope: "all",
+    });
+    assert.equal(resolveRecommendedReplyMode(settings, p2pThreadReply), "thread");
+    assert.equal(resolveRecommendedReplyMode(settings, p2pOrdinaryQuote), "quote");
+
+    const p2pInquiryPrompt = buildInquiryReplyPrompt(
+      {
+        id: "inq_p2p",
+        originAgentId: "agent_fg",
+        chatId: "p2p_liang",
+        chatName: "梁嘉成",
+        chatType: "p2p",
+        anchor: "",
+        sentMsgId: "m_p2p_root",
+        questionText: "ci一直卡在 build_cache阶段",
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 3600_000,
+        replyCount: 0,
+      },
+      [p2pThreadReply],
+    );
+    assert.match(p2pInquiryPrompt, /in_thread="true"/);
+    assert.match(p2pInquiryPrompt, /replyMode="thread", anchor="m_p2p_root"/);
+
+    // readRecentMessages with anchor filter finds both the root and the P2P thread reply
+    const scopedRecent = readRecentMessages(dbPath, "p2p_liang", 20, "m_p2p_root");
+    assert.equal(scopedRecent.some((m) => m.msgId === "m_p2p_root"), true);
+    const recentThreadMsg = scopedRecent.find((m) => m.msgId === "m_p2p_thread_reply");
+    assert.equal(recentThreadMsg?.anchor, "m_p2p_root");
+    assert.equal(recentThreadMsg?.inThread, true);
+
+    const store = new DraftStore(path.join(dir, "state.json"));
+    const bridge = new LarkMessageBridge({
+      getSettings: () => settings,
+      findPendingDraftId: () => null,
+      dispatchToChat: async () => ({ ok: true, agentId: "a1", output: "ok" }),
+      onStatusChange: () => {},
+    });
+    const sentCalls: Array<{ replyMode: string; anchor?: string; quoteMsgId?: string }> = [];
+    const tools = createLarkAgentTools({
+      server: {
+        notifications: { send: async () => {} },
+      } as unknown as Parameters<typeof createLarkAgentTools>[0]["server"],
+      getSettings: () => settings,
+      store,
+      bridge,
+      pullSelfReactions: async () => ({ ok: true, byMessageId: {} }),
+      sendReply: async (_paths, _region, req) => {
+        sentCalls.push({
+          replyMode: req.replyMode,
+          anchor: req.anchor,
+          quoteMsgId: req.quoteMsgId,
+        });
+        return { ok: true, output: "ok", msgId: `sent_${sentCalls.length}` };
+      },
+    });
+
+    const ctx = { agent: { id: "agent_fg" } } as unknown as Parameters<
+      ReturnType<typeof createLarkAgentTools>[number]["execute"]
+    >[1];
+
+    // 1. lark_ask_chat with quoteMsgId pointing to P2P thread reply -> auto-continues inside P2P thread
+    const askChat = tools.find((t) => t.name === "lark_ask_chat")!;
+    await askChat.execute(
+      {
+        chatId: "p2p_liang",
+        chatType: "p2p",
+        text: "刚在本地跑过全绿了",
+        replyMode: "quote",
+        quoteMsgId: "m_p2p_thread_reply",
+        anchor: "",
+        trackReply: true,
+        reason: "reply in p2p thread",
+      },
+      ctx,
+    );
+    assert.deepEqual(sentCalls[0], {
+      replyMode: "thread",
+      anchor: "m_p2p_root",
+      quoteMsgId: undefined,
+    });
+
+    // 2. lark_upsert_draft even if caller passes quote + empty anchor -> auto-continues inside P2P thread
+    const upsertDraft = tools.find((t) => t.name === "lark_upsert_draft")!;
+    await upsertDraft.execute(
+      {
+        chatId: "p2p_liang",
+        chatType: "p2p",
+        anchor: "",
+        latestMsgId: "m_p2p_thread_reply",
+        replyMode: "quote",
+        draftText: "刚本地跑了 10 个包全绿",
+        reasoning: "verified locally",
+        suggestedAction: "reply",
+        decision: "auto_answer",
+        confidence: "high",
+      },
+      ctx,
+    );
+    assert.deepEqual(sentCalls[1], {
+      replyMode: "thread",
+      anchor: "m_p2p_root",
+      quoteMsgId: "m_p2p_thread_reply",
+    });
+  });
 });
