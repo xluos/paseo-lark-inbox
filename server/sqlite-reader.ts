@@ -710,6 +710,7 @@ export function readChatTimeline(
     limit?: number;
     beforeCreateTime?: number;
     beforeId?: number;
+    anchor?: string;
     myUserId?: string;
     myNames?: Set<string>;
     ignoreAtAll?: boolean;
@@ -747,32 +748,25 @@ export function readChatTimeline(
   try {
     const hasCursor =
       options.beforeCreateTime !== undefined && options.beforeId !== undefined;
+    const anchorFilter = options.anchor?.trim() ?? "";
     const queryTimelineRows = (cols: string): Array<Record<string, unknown>> => {
-      const sql = hasCursor
-        ? `SELECT ${cols}
+      const conditions = ["chat_id = ?"];
+      const params: Array<string | number> = [chatId];
+      if (anchorFilter) {
+        conditions.push("(anchor = ? OR root_id = ? OR msg_id = ?)");
+        params.push(anchorFilter, anchorFilter, anchorFilter);
+      }
+      if (hasCursor) {
+        conditions.push("(create_time < ? OR (create_time = ? AND id < ?))");
+        params.push(options.beforeCreateTime!, options.beforeCreateTime!, options.beforeId!);
+      }
+      const sql = `SELECT ${cols}
            FROM messages
-           WHERE chat_id = ?
-             AND (create_time < ? OR (create_time = ? AND id < ?))
-           ORDER BY create_time DESC, position DESC, id DESC
-           LIMIT ?`
-        : `SELECT ${cols}
-           FROM messages
-           WHERE chat_id = ?
+           WHERE ${conditions.join("\n             AND ")}
            ORDER BY create_time DESC, position DESC, id DESC
            LIMIT ?`;
-      return (
-        hasCursor
-          ? db
-              .prepare(sql)
-              .all(
-                chatId,
-                options.beforeCreateTime!,
-                options.beforeCreateTime!,
-                options.beforeId!,
-                limit + 1,
-              )
-          : db.prepare(sql).all(chatId, limit + 1)
-      ) as Array<Record<string, unknown>>;
+      params.push(limit + 1);
+      return db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
     };
     let rawRows: Array<Record<string, unknown>>;
     try {
@@ -1452,7 +1446,7 @@ export function checkGroupFollowUpSignal(
   msg: Pick<
     RawLarkMessage,
     "id" | "chatId" | "senderId" | "parentId" | "rootId" | "anchor" | "createTime" | "mentionsOthers"
-  >,
+  > & { chatType?: RawLarkMessage["chatType"] },
   myUserId: string,
   options: { followUpWindowSec?: number; topicWindowSec?: number } = {},
 ): { isFollowUp: boolean; reason: GroupFollowUpReason | null } {
@@ -1479,7 +1473,7 @@ export function checkGroupFollowUpSignal(
     }
 
     // 2. Reply in a topic/thread where I recently participated
-    const threadKey = msg.anchor || msg.rootId;
+    const threadKey = (msg.anchor || msg.rootId || "").trim();
     if (threadKey) {
       const minTopicTime = msg.createTime > 0 ? msg.createTime - topicWindowSec : 0;
       const myTopicRow = db
@@ -1499,9 +1493,16 @@ export function checkGroupFollowUpSignal(
       if (myTopicRow) {
         return { isFollowUp: true, reason: "topic_followup" };
       }
+      // Never fall through to whole-chat recent_conversation across distinct topics/threads
+      return { isFollowUp: false, reason: null };
     }
 
-    // 3. Recent conversation window in main group chat:
+    // Topic groups are strictly organized by topics; never cross-match via whole-chat window
+    if (msg.chatType === "topic_group") {
+      return { isFollowUp: false, reason: null };
+    }
+
+    // 3. Recent conversation window in main group chat (main stream only, excluding sub-threads):
     //    I replied within followUpWindowSec and the same counterpart (or immediate responder) follows up.
     if (msg.createTime > 0) {
       const minTime = msg.createTime - followUpWindowSec;
@@ -1512,6 +1513,8 @@ export function checkGroupFollowUpSignal(
              AND id < ?
              AND create_time >= ?
              AND COALESCE(msg_type, 0) != 6
+             AND COALESCE(anchor, '') = ''
+             AND COALESCE(root_id, '') = ''
            ORDER BY create_time DESC, id DESC
            LIMIT 10`,
         )

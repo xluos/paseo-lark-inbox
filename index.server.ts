@@ -513,6 +513,7 @@ export default function contribute(server: PluginServerContext) {
         ? readChatTimeline(paths.dbPath, batch.chatId, {
             myUserId: acct.userId,
             limit: 10,
+            ...(batch.anchor ? { anchor: batch.anchor } : {}),
           }).messages.map((m) => ({
             msgId: m.msgId,
             anchor: m.anchor,
@@ -1060,6 +1061,7 @@ export default function contribute(server: PluginServerContext) {
                 myUserId: acct.userId,
                 limit,
                 beforeCreateTime,
+                ...(batch.anchor ? { anchor: batch.anchor } : {}),
               });
               if (res.messages.length === 0) return "没有更早的消息了";
               return res.messages

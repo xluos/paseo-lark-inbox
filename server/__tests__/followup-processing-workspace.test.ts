@@ -11,6 +11,7 @@ import { resolvePaths } from "../paths";
 import {
   checkGroupFollowUpSignal,
   hasOwnerManualReplyAfter,
+  readChatTimeline,
   type RawLarkMessage,
 } from "../sqlite-reader";
 import { DraftStore } from "../store";
@@ -194,6 +195,132 @@ describe("owner manual reply guard & group follow-up detection", () => {
         true,
       ),
       true,
+    );
+  });
+
+  it("isolates topic_group / thread follow-up detection and timeline reads by anchor", () => {
+    const dir = makeTempDir("lark-topic-isolation-db-");
+    const dbPath = path.join(dir, "messages.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT,
+        chat_id TEXT,
+        chat_name TEXT,
+        chat_type INTEGER,
+        anchor TEXT,
+        root_id TEXT,
+        parent_id TEXT,
+        sender_id TEXT,
+        sender_name TEXT,
+        msg_type INTEGER,
+        content TEXT,
+        content_data TEXT,
+        position INTEGER,
+        create_time INTEGER,
+        direction TEXT
+      );
+      CREATE TABLE agent_sent (msg_id TEXT PRIMARY KEY);
+    `);
+
+    const insert = db.prepare(`
+      INSERT INTO messages (msg_id, chat_id, chat_name, chat_type, anchor, root_id, parent_id, sender_id, sender_name, msg_type, content, content_data, position, create_time, direction)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 4, ?, '', 1, ?, ?)
+    `);
+
+    // Topic A (MR !4557): started by someone else, owner participated at t=1010
+    insert.run("topic_a_root", "tg1", "XAgent 方案和 Code Review", 3, "topic_a_root", "", "", "u_other", "张三", "MR !4557 讨论串", 1000, "in");
+    // Topic B (MR !4577): someone else started a totally separate topic at t=1005
+    insert.run("topic_b_root", "tg1", "XAgent 方案和 Code Review", 3, "topic_b_root", "", "", "u_han", "韩孟男", "请审核 MR !4577", 1005, "in");
+    // Owner replies in Topic A at t=1010
+    insert.run("topic_a_me", "tg1", "XAgent 方案和 Code Review", 3, "topic_a_root", "topic_a_root", "topic_a_root", "u_me", "徐帅武", "@李洋 看下这个交互", 1010, "out");
+    // 12 seconds later (t=1022), Wang replies in Topic B (where owner never participated)
+    insert.run("topic_b_wang", "tg1", "XAgent 方案和 Code Review", 3, "topic_b_root", "topic_b_root", "topic_b_root", "u_wang", "王立夫", "#cr一下这个代码", 1022, "in");
+    // 20 seconds later (t=1030), Li replies in Topic A (where owner DID participate)
+    insert.run("topic_a_li", "tg1", "XAgent 方案和 Code Review", 3, "topic_a_root", "topic_a_root", "topic_a_root", "u_li", "李洋", "交互没问题", 1030, "in");
+
+    // Normal group g2: owner spoke inside a sub-thread, then someone speaks in main stream 10s later
+    insert.run("g2_thread_me", "g2", "研发群", 2, "g2_thread_root", "g2_thread_root", "g2_thread_root", "u_me", "徐帅武", "子话题里的回复", 2000, "out");
+    insert.run("g2_main_other", "g2", "研发群", 2, "", "", "", "u_other", "张三", "主群里聊别的事", 2010, "in");
+    db.close();
+
+    // Topic B message must NOT cross-match owner's message in Topic A via recent_conversation
+    const crossTopic = checkGroupFollowUpSignal(
+      dbPath,
+      {
+        id: 4,
+        chatId: "tg1",
+        chatType: "topic_group",
+        senderId: "u_wang",
+        parentId: "topic_b_root",
+        rootId: "topic_b_root",
+        anchor: "topic_b_root",
+        createTime: 1022,
+        mentionsOthers: false,
+      },
+      "u_me",
+    );
+    assert.equal(crossTopic.isFollowUp, false);
+    assert.equal(crossTopic.reason, null);
+
+    // Same Topic A follow-up still matches topic_followup
+    const sameTopic = checkGroupFollowUpSignal(
+      dbPath,
+      {
+        id: 5,
+        chatId: "tg1",
+        chatType: "topic_group",
+        senderId: "u_li",
+        parentId: "topic_a_root",
+        rootId: "topic_a_root",
+        anchor: "topic_a_root",
+        createTime: 1030,
+        mentionsOthers: false,
+      },
+      "u_me",
+    );
+    assert.equal(sameTopic.isFollowUp, true);
+    assert.equal(sameTopic.reason, "topic_followup");
+
+    // Normal group main stream must NOT cross-match owner's reply inside a sub-thread
+    const subThreadLeak = checkGroupFollowUpSignal(
+      dbPath,
+      {
+        id: 7,
+        chatId: "g2",
+        chatType: "group",
+        senderId: "u_other",
+        parentId: "",
+        rootId: "",
+        anchor: "",
+        createTime: 2010,
+        mentionsOthers: false,
+      },
+      "u_me",
+    );
+    assert.equal(subThreadLeak.isFollowUp, false);
+    assert.equal(subThreadLeak.reason, null);
+
+    // readChatTimeline with anchor returns ONLY messages from that topic
+    const topicATimeline = readChatTimeline(dbPath, "tg1", {
+      myUserId: "u_me",
+      anchor: "topic_a_root",
+      limit: 10,
+    });
+    assert.deepEqual(
+      topicATimeline.messages.map((m) => m.msgId),
+      ["topic_a_root", "topic_a_me", "topic_a_li"],
+    );
+
+    const topicBTimeline = readChatTimeline(dbPath, "tg1", {
+      myUserId: "u_me",
+      anchor: "topic_b_root",
+      limit: 10,
+    });
+    assert.deepEqual(
+      topicBTimeline.messages.map((m) => m.msgId),
+      ["topic_b_root", "topic_b_wang"],
     );
   });
 
