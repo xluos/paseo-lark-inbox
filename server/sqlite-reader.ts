@@ -1712,6 +1712,109 @@ export function queryNewReactionEvents(
   }
 }
 
+export interface ActiveMessageReaction {
+  userId: string;
+  userName: string;
+  reactionType: string;
+  createTime: number;
+}
+
+export function readActiveReactionsForMessages(
+  dbPath: string,
+  msgIds: string[],
+): Map<string, ActiveMessageReaction[]> {
+  const result = new Map<string, ActiveMessageReaction[]>();
+  const unique = [...new Set(msgIds.map((s) => s.trim()).filter(Boolean))];
+  if (unique.length === 0 || !existsSync(dbPath)) return result;
+
+  const db = openReadOnly(dbPath);
+  try {
+    const placeholders = unique.map(() => "?").join(",");
+    const rows = db
+      .prepare(
+        `SELECT id, msg_id, user_id, reaction_type, is_cancelled, create_time
+         FROM reaction_events
+         WHERE msg_id IN (${placeholders})
+         ORDER BY id ASC`,
+      )
+      .all(...unique) as Array<Record<string, unknown>>;
+    if (rows.length === 0) return result;
+
+    const byMsg = new Map<string, Map<string, ActiveMessageReaction>>();
+    const allUserIds = new Set<string>();
+
+    for (const r of rows) {
+      const msgId = String(r.msg_id ?? "").trim();
+      const userId = String(r.user_id ?? "").trim();
+      const reactionType = String(r.reaction_type ?? "").trim();
+      if (!msgId || !reactionType) continue;
+      const isCancelled = Number(r.is_cancelled ?? 0) !== 0;
+      const createTime = Number(r.create_time ?? 0);
+
+      let activeMap = byMsg.get(msgId);
+      if (!activeMap) {
+        activeMap = new Map();
+        byMsg.set(msgId, activeMap);
+      }
+      const key = `${userId}::${reactionType.toLowerCase()}`;
+      if (isCancelled) {
+        activeMap.delete(key);
+      } else {
+        activeMap.set(key, {
+          userId,
+          userName: "",
+          reactionType,
+          createTime,
+        });
+        if (userId) allUserIds.add(userId);
+      }
+    }
+
+    const userNames = new Map<string, string>();
+    if (allUserIds.size > 0) {
+      const uList = [...allUserIds];
+      const uPlaceholders = uList.map(() => "?").join(",");
+      try {
+        const nameRows = db
+          .prepare(
+            `SELECT sender_id, sender_name FROM messages
+             WHERE sender_id IN (${uPlaceholders})
+               AND sender_name != '' AND sender_name != '我'
+             GROUP BY sender_id`,
+          )
+          .all(...uList) as Array<{ sender_id?: string; sender_name?: string }>;
+        for (const nr of nameRows) {
+          const sid = String(nr.sender_id ?? "").trim();
+          const sname = String(nr.sender_name ?? "").trim();
+          if (sid && sname) userNames.set(sid, sname);
+        }
+      } catch {
+        // ignore name lookup failure
+      }
+    }
+
+    for (const [msgId, activeMap] of byMsg.entries()) {
+      if (activeMap.size === 0) continue;
+      const list: ActiveMessageReaction[] = [];
+      for (const item of activeMap.values()) {
+        list.push({
+          ...item,
+          userName: userNames.get(item.userId) || "",
+        });
+      }
+      list.sort((a, b) => a.createTime - b.createTime);
+      result.set(msgId, list);
+    }
+
+    return result;
+  } catch {
+    // Table may not exist yet on older LarkAgentX databases
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
 export function readRawMessageById(
   dbPath: string,
   msgId: string,

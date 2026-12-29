@@ -449,6 +449,7 @@ export default function contribute(server: PluginServerContext) {
         );
     },
     matchInquiry: (msg, isGroupFollowUp) => inquiryStore.matchIncoming(msg, { isGroupFollowUp }),
+    matchInquiryReaction: (params) => inquiryStore.matchReaction(params),
     dispatchToInquiry: async ({ inquiry, prompt, paths }) => {
       const res = await chatRouter.sendToAgentById(inquiry.originAgentId, prompt, paths);
       if (res.ok) {

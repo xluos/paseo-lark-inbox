@@ -48,6 +48,7 @@ import { formatTimestampMs, readCleanTranscriptTurns } from "./session-history";
 import {
   findP2pChatIdBySenderId,
   hasOwnerManualReplyAfter,
+  readActiveReactionsForMessages,
   readMessageThreadInfo,
   readRecentMessages,
   resolveChatMetaFromDb,
@@ -570,6 +571,23 @@ export function createLarkAgentTools(deps: {
         }
       }
 
+      const activeReactionsMap = readActiveReactionsForMessages(
+        paths.dbPath,
+        sliced.map((m) => m.msgId),
+      );
+      const reactionMissingNameIds = [
+        ...new Set(
+          [...activeReactionsMap.values()]
+            .flat()
+            .filter((r) => !r.userName && r.userId)
+            .map((r) => r.userId),
+        ),
+      ];
+      const cachedReactionNames =
+        reactionMissingNameIds.length > 0
+          ? resolveCachedEntityLabels(paths.entityLabelsPath, "sender", reactionMissingNameIds)
+          : {};
+
       const messages = sliced.map(({ needsCardHydration: _needsHydration, quotedMessage, ...rest }) => {
         const hydrated = hydratedCardCache.get(rest.msgId);
         const resolvedQuoteRaw =
@@ -580,10 +598,19 @@ export function createLarkAgentTools(deps: {
           const hydratedQuote = hydratedCardCache.get(quoteRest.msgId);
           cleanQuote = hydratedQuote ? { ...quoteRest, content: hydratedQuote } : quoteRest;
         }
+        const rawReactions = activeReactionsMap.get(rest.msgId);
+        const reactions =
+          rawReactions && rawReactions.length > 0
+            ? rawReactions.map((r) => ({
+                ...r,
+                userName: r.userName || cachedReactionNames[r.userId] || r.userId,
+              }))
+            : undefined;
         return {
           ...rest,
           ...(hydrated ? { content: hydrated } : {}),
           ...(cleanQuote ? { quotedMessage: cleanQuote } : {}),
+          ...(reactions ? { reactions } : {}),
         };
       });
 
@@ -604,10 +631,13 @@ export function createLarkAgentTools(deps: {
               ? `会话 ${chatId} 在 msg_id=${trimmedAfter} 之后暂无新消息。`
               : `会话 ${chatId} 暂无本地消息记录。`
             : messages
-                .map(
-                  (m) =>
-                    `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""}${formatQuotedInlineTag(m.parentId, m.quotedMessage)} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}`,
-                )
+                .map((m) => {
+                  const reactionTag =
+                    m.reactions && m.reactions.length > 0
+                      ? ` [表情: ${m.reactions.map((r) => `${r.userName || r.userId} ${r.reactionType}`).join(", ")}]`
+                      : "";
+                  return `[${m.createTime}] [msg_id=${m.msgId}]${m.inThread && m.anchor ? ` [话题内 anchor=${m.anchor}]` : ""}${formatQuotedInlineTag(m.parentId, m.quotedMessage)} ${m.direction === "out" ? "我" : m.senderName || m.senderId}: ${m.content}${reactionTag}`;
+                })
                 .join("\n"),
         structuredContent: {
           chatId,

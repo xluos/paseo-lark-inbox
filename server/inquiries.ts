@@ -501,6 +501,49 @@ export class OutboundInquiryStore {
     return best.inquiry;
   }
 
+  matchReaction(params: {
+    msgId: string;
+    senderId?: string;
+    senderName?: string;
+  }): OutboundInquiry | null {
+    this.pruneExpired();
+    const msgId = (params.msgId ?? "").trim();
+    if (!msgId) return null;
+
+    const nowMs = this.now();
+    const matched = this.inquiries
+      .filter(
+        (inq) =>
+          inq.sentMsgId === msgId ||
+          Boolean(
+            inq.previousQuotes?.some((quote) => quote.expiresAt > nowMs && quote.sentMsgId === msgId),
+          ),
+      )
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    if (matched.length === 0) return null;
+
+    const senderId = (params.senderId ?? "").trim();
+    const senderName = (params.senderName ?? "").trim();
+
+    for (const inq of matched) {
+      if (
+        (inq.chatType === "group" || inq.chatType === "topic_group") &&
+        hasExplicitInquiryTargets(inq)
+      ) {
+        const hasTargetIds = Boolean(inq.targetUserIds && inq.targetUserIds.length > 0);
+        const canVerifyTarget =
+          (hasTargetIds && Boolean(senderId)) || Boolean(senderName);
+        if (canVerifyTarget && !matchesInquiryTarget(inq, senderId, senderName)) {
+          continue;
+        }
+      }
+      return inq;
+    }
+
+    return null;
+  }
+
   matchIncoming(
     msg: Pick<
       RawLarkMessage,

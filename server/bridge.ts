@@ -37,6 +37,7 @@ import {
   readOwnerStyleSamples,
   readRawMessageById,
   readSurroundingMessages,
+  resolveLocalEntityLabels,
   type GroupFollowUpReason,
   type OwnerStyleSamples,
   type QuotedMessageSummary,
@@ -89,6 +90,76 @@ export function matchReactionTriggerEmoji(reactionType: string, emojisCsv: strin
     .filter(Boolean);
   if (configured.length === 0) return false;
   return configured.includes(target);
+}
+
+const LOW_SIGNAL_INQUIRY_REACTIONS = new Set([
+  "lol",
+  "laugh",
+  "haha",
+  "chuckle",
+  "smile",
+  "slightly_smiling",
+  "joyful",
+  "smirk",
+  "grin",
+  "applause",
+  "clap",
+  "party",
+  "fireworks",
+  "heart",
+  "rose",
+  "beer",
+  "coffee",
+  "praise",
+  "blush",
+  "shy",
+  "kiss",
+  "hug",
+  "dog",
+  "doge",
+  "petrified",
+  "shocked",
+  "wow",
+  "yay",
+]);
+
+const INQUIRY_REACTION_MEANINGS: Record<string, string> = {
+  done: "已完成/收到",
+  ok: "好的/确认",
+  get: "已收到",
+  checkmark: "已确认/完成",
+  completed: "已完成",
+  approved: "已通过",
+  thumbsup: "赞/同意",
+  darkthumbsup: "赞/同意",
+  yes: "同意/可以",
+  jiayi: "+1/赞同",
+  thanks: "感谢",
+  salute: "收到/致敬",
+  muscle: "加油/确认",
+  onit: "正在处理",
+  onesecond: "稍等",
+  gogogo: "去处理中",
+  typing: "正在回复",
+  look: "在看",
+  eyes: "在看",
+  no: "不行/拒绝",
+  cross: "拒绝/未通过",
+  reject: "拒绝",
+  question: "有疑问",
+  confused: "有疑问",
+};
+
+export function isLowSignalInquiryReaction(reactionType: string): boolean {
+  const code = normalizeReactionEmojiCode(reactionType);
+  if (!code) return true;
+  return LOW_SIGNAL_INQUIRY_REACTIONS.has(code);
+}
+
+export function describeInquiryReaction(reactionType: string): string {
+  const raw = (reactionType || "").trim();
+  const code = normalizeReactionEmojiCode(raw);
+  return INQUIRY_REACTION_MEANINGS[code] || raw;
 }
 
 export interface SelfCommandMatch {
@@ -247,11 +318,21 @@ interface PendingSelfCommand {
   triggerReactionType?: string;
 }
 
+export interface PendingInquiryReaction {
+  eventId: number;
+  msgId: string;
+  userId: string;
+  userName: string;
+  reactionType: string;
+  createTime: number;
+}
+
 interface PendingGroup {
   key: string;
   chatId: string;
   anchor: string;
   msgs: RawLarkMessage[];
+  inquiryReactions?: PendingInquiryReaction[];
   firstSeenAt: number;
   lastSeenAt: number;
   followUpReason: GroupFollowUpReason | null;
@@ -455,9 +536,11 @@ export function buildInquiryReplyPrompt(
   inquiry: OutboundInquiry,
   msgs: RawLarkMessage[],
   quotedMessages?: ReadonlyMap<string, QuotedMessageSummary>,
+  reactions?: PendingInquiryReaction[],
 ): string {
   const latest = msgs[msgs.length - 1];
-  const chatName = latest.chatName || inquiry.chatName || latest.chatId;
+  const validReactions = reactions ?? [];
+  const chatName = latest?.chatName || inquiry.chatName || latest?.chatId || inquiry.chatId;
   const msgXml = msgs
     .map(
       (m) => `  <feishu_message>
@@ -470,22 +553,63 @@ export function buildInquiryReplyPrompt(
     )
     .join("\n");
 
-  const replyHint = isMessageInThread(latest)
-    ? `chatId="${inquiry.chatId}", replyMode="thread", anchor="${latest.anchor}"`
-    : `chatId="${inquiry.chatId}", replyMode="quote", quoteMsgId="${latest.msgId}"`;
+  const reactionXml = validReactions
+    .map((r) => {
+      const meaning = describeInquiryReaction(r.reactionType);
+      const meaningAttr =
+        meaning && meaning !== r.reactionType ? ` meaning="${escapeXml(meaning)}"` : "";
+      return `  <feishu_reaction>
+    <chat id="${escapeXml(inquiry.chatId)}" name="${escapeXml(chatName)}" type="${escapeXml(inquiry.chatType)}"${inquiry.anchor ? ` anchor="${escapeXml(inquiry.anchor)}"` : ""}/>
+    <sender id="${escapeXml(r.userId)}" name="${escapeXml(r.userName || r.userId)}"/>
+    <target_msg_id>${escapeXml(r.msgId)}</target_msg_id>
+    <reaction code="${escapeXml(r.reactionType)}"${meaningAttr}/>
+    <timestamp unix="${r.createTime}">${escapeXml(formatUnixSec(r.createTime))}</timestamp>
+  </feishu_reaction>`;
+    })
+    .join("\n");
 
-  return `你之前通过飞书向「${chatName}」（chat_id=${inquiry.chatId}）发送的消息收到了新回复：
+  const replyHint = latest
+    ? isMessageInThread(latest)
+      ? `chatId="${inquiry.chatId}", replyMode="thread", anchor="${latest.anchor}"`
+      : `chatId="${inquiry.chatId}", replyMode="quote", quoteMsgId="${latest.msgId}"`
+    : inquiry.anchor
+      ? `chatId="${inquiry.chatId}", replyMode="thread", anchor="${inquiry.anchor}"`
+      : inquiry.sentMsgId
+        ? `chatId="${inquiry.chatId}", replyMode="quote", quoteMsgId="${inquiry.sentMsgId}"`
+        : `chatId="${inquiry.chatId}"`;
+
+  const sections: string[] = [];
+  if (msgs.length > 0) {
+    sections.push(`<feishu_inquiry_replies count="${msgs.length}">\n${msgXml}\n</feishu_inquiry_replies>`);
+  }
+  if (validReactions.length > 0) {
+    sections.push(
+      `<feishu_inquiry_reactions count="${validReactions.length}">\n${reactionXml}\n</feishu_inquiry_reactions>`,
+    );
+  }
+
+  const intro =
+    msgs.length === 0 && validReactions.length > 0
+      ? `你之前通过飞书向「${chatName}」（chat_id=${inquiry.chatId}）发送的消息收到了对方的表情回应：`
+      : `你之前通过飞书向「${chatName}」（chat_id=${inquiry.chatId}）发送的消息收到了新回复：`;
+
+  const reactionGuidance =
+    validReactions.length > 0
+      ? `\n**关于表情回应的处理**：
+- 若对方贴的是 \`DONE\` / \`OK\` / \`Get\` / \`THUMBSUP\` 等完成/确认类表情，请结合原消息判断是否表示对方已完成你请求的操作（如加权限、审批、合码等）；若是，请直接继续推进后续任务并向主人汇报，**不必为了礼貌再给对方发无意义的飞书回复**。
+- 若对方贴的是 \`OnIt\` / \`OneSecond\` / \`GoGoGo\` / \`LOOK\` / \`Eyes\` 等处理中/稍等类表情，说明对方已接单但尚未完结，请**保持追踪（不要调用 \`lark_untrack_chat\`）**，等待后续进展。`
+      : "";
+
+  return `${intro}
 
 <original_inquiry sent_msg_id="${escapeXml(inquiry.sentMsgId)}">
 ${escapeXml(inquiry.questionText)}
 </original_inquiry>
 
-<feishu_inquiry_replies count="${msgs.length}">
-${msgXml}
-</feishu_inquiry_replies>
+${sections.join("\n\n")}
 
-请结合以上回复继续推进当前任务或向主人汇报结果；如仍需继续在飞书回复/追问对方，请调用 \`lark_ask_chat\`（${replyHint}）。
-**注意不要过早取消追踪**：如果对方仅回复「好」「收到」「我去看看」「稍等」「我先测下」等表示待核对/待验收/稍后反馈的过渡消息，说明事情尚未闭环，请**保持追踪（不要调用 \`lark_untrack_chat\`）**；只有当事项已彻底验收完结、或对方明确结束该话题且不再需要回流时，才在收尾消息传 \`trackReply: false\` 或调用 \`lark_untrack_chat\`（chatId="${inquiry.chatId}"）停止追踪。`;
+请结合以上回复继续推进当前任务或向主人汇报结果；如仍需继续在飞书回复/追问对方，请调用 \`lark_ask_chat\`（${replyHint}）。${reactionGuidance}
+**注意不要过早取消追踪**：如果对方仅回复「好」「收到」「我去看看」「稍等」「我先测下」或贴出处理中表情表示待核对/待验收/稍后反馈，说明事情尚未闭环，请**保持追踪（不要调用 \`lark_untrack_chat\`）**；只有当事项已彻底验收完结、或对方明确结束该话题且不再需要回流时，才在收尾消息传 \`trackReply: false\` 或调用 \`lark_untrack_chat\`（chatId="${inquiry.chatId}"）停止追踪。`;
 }
 
 export function buildSelfCommandPrompt(
@@ -757,6 +881,11 @@ export class LarkMessageBridge {
   private findPendingDraftId: (chatId: string, anchor: string) => string | null;
   private getGroupAutoReplyState?: (chatId: string, anchor: string) => GroupAutoReplyState;
   private matchInquiry?: (msg: RawLarkMessage, isGroupFollowUp: boolean) => OutboundInquiry | null;
+  private matchInquiryReaction?: (params: {
+    msgId: string;
+    senderId?: string;
+    senderName?: string;
+  }) => OutboundInquiry | null;
   private dispatchToInquiry?: (input: {
     inquiry: OutboundInquiry;
     prompt: string;
@@ -834,6 +963,11 @@ export class LarkMessageBridge {
     findPendingDraftId: (chatId: string, anchor: string) => string | null;
     getGroupAutoReplyState?: (chatId: string, anchor: string) => GroupAutoReplyState;
     matchInquiry?: (msg: RawLarkMessage, isGroupFollowUp: boolean) => OutboundInquiry | null;
+    matchInquiryReaction?: (params: {
+      msgId: string;
+      senderId?: string;
+      senderName?: string;
+    }) => OutboundInquiry | null;
     dispatchToInquiry?: (input: {
       inquiry: OutboundInquiry;
       prompt: string;
@@ -910,6 +1044,7 @@ export class LarkMessageBridge {
     this.findPendingDraftId = options.findPendingDraftId;
     this.getGroupAutoReplyState = options.getGroupAutoReplyState;
     this.matchInquiry = options.matchInquiry;
+    this.matchInquiryReaction = options.matchInquiryReaction;
     this.dispatchToInquiry = options.dispatchToInquiry;
     this.onDispatchStart = options.onDispatchStart;
     this.onDispatchFinish = options.onDispatchFinish;
@@ -1476,16 +1611,128 @@ export class LarkMessageBridge {
         }
       }
 
-      // Scan owner reaction events (e.g. reacting with [在做了] / OnIt triggers AI reply to that message)
+      // Scan reaction events:
+      // 1) Owner reaction triggers (e.g. reacting with [稍等] / OneSecond triggers AI reply to that message)
+      // 2) Others' reactions on tracked outbound inquiries (e.g. colleague reacts with DONE/OK/OnIt)
       const newReactions = queryNewReactionEvents(paths.dbPath, this.scannedReactionId, 100);
       if (newReactions.length > 0) {
         for (const ev of newReactions) {
           this.scannedReactionId = ev.id;
-          if (!settings.reactionTriggerEnabled) continue;
-          if (ev.isCancelled) continue;
           if (!ev.msgId || !ev.reactionType) continue;
+
+          const isOtherUserReaction =
+            Boolean(acct.userId) && Boolean(ev.userId) && ev.userId !== acct.userId;
+
+          if (ev.isCancelled) {
+            if (isOtherUserReaction) {
+              const cancelledCode = ev.reactionType.toLowerCase();
+              for (const [pk, pg] of [...this.pendingGroups.entries()]) {
+                if (!pg.inquiryReactions || pg.inquiryReactions.length === 0) continue;
+                const remaining = pg.inquiryReactions.filter(
+                  (r) =>
+                    !(
+                      r.msgId === ev.msgId &&
+                      r.userId === ev.userId &&
+                      r.reactionType.toLowerCase() === cancelledCode
+                    ),
+                );
+                if (remaining.length !== pg.inquiryReactions.length) {
+                  pg.inquiryReactions = remaining;
+                  if (pg.msgs.length === 0 && remaining.length === 0) {
+                    this.pendingGroups.delete(pk);
+                  }
+                }
+              }
+            }
+            continue;
+          }
+
           if (ev.createTime > 0 && nowSec - ev.createTime > STALE_SECONDS) continue;
-          if (acct.userId && ev.userId && ev.userId !== acct.userId) continue;
+
+          if (isOtherUserReaction) {
+            if (!this.matchInquiryReaction) continue;
+            if (isLowSignalInquiryReaction(ev.reactionType)) continue;
+
+            const dbNames = resolveLocalEntityLabels(paths.dbPath, "sender", [ev.userId]);
+            const cachedNames = dbNames[ev.userId]
+              ? dbNames
+              : resolveCachedEntityLabels(paths.entityLabelsPath, "sender", [ev.userId]);
+            const senderName = (dbNames[ev.userId] || cachedNames[ev.userId] || "").trim();
+
+            const matchedInquiry = this.matchInquiryReaction({
+              msgId: ev.msgId,
+              senderId: ev.userId,
+              senderName,
+            });
+            if (!matchedInquiry) continue;
+
+            if (!settings.includeBots) {
+              const botAllowSet = new Set(parseCsvList(settings.botAllowSenders));
+              const senderAllowed =
+                botAllowSet.has(ev.userId) || (senderName && botAllowSet.has(senderName));
+              if (!senderAllowed) {
+                this.loadBotCache(paths.botCachePath);
+                let isBot = this.botCache.get(ev.userId);
+                if (isBot === undefined) {
+                  await this.resolveBotSenders(settings, paths, [ev.userId]);
+                  isBot = this.botCache.get(ev.userId);
+                }
+                if (isBot === true) {
+                  continue;
+                }
+              }
+            }
+
+            const baseKey = makeGroupKey(matchedInquiry.chatId, matchedInquiry.anchor);
+            const key = `${baseKey}::inq:${matchedInquiry.originAgentId}`;
+            const reactionEntry: PendingInquiryReaction = {
+              eventId: ev.id,
+              msgId: ev.msgId,
+              userId: ev.userId,
+              userName: senderName || ev.userId,
+              reactionType: ev.reactionType,
+              createTime: ev.createTime || Math.floor(nowSec),
+            };
+            const existing = this.pendingGroups.get(key);
+            if (existing) {
+              const list = existing.inquiryReactions ?? (existing.inquiryReactions = []);
+              const dupIdx = list.findIndex(
+                (r) =>
+                  r.msgId === reactionEntry.msgId &&
+                  r.userId === reactionEntry.userId &&
+                  r.reactionType.toLowerCase() === reactionEntry.reactionType.toLowerCase(),
+              );
+              if (dupIdx >= 0) {
+                list[dupIdx] = reactionEntry;
+              } else {
+                list.push(reactionEntry);
+              }
+              existing.lastSeenAt = nowSec;
+              if (!existing.matchedInquiry) {
+                existing.matchedInquiry = matchedInquiry;
+              }
+            } else {
+              this.pendingGroups.set(key, {
+                key,
+                chatId: matchedInquiry.chatId,
+                anchor: matchedInquiry.anchor,
+                msgs: [],
+                inquiryReactions: [reactionEntry],
+                firstSeenAt: nowSec,
+                lastSeenAt: nowSec,
+                followUpReason: null,
+                matchedInquiry,
+                selfCommand: null,
+                isOwnerSelfTrigger: false,
+              });
+            }
+            console.log(
+              `[lark-inbox] inquiry reaction +${ev.reactionType} by ${senderName || ev.userId} on msg=${ev.msgId} queued for origin agent ${matchedInquiry.originAgentId}`,
+            );
+            continue;
+          }
+
+          if (!settings.reactionTriggerEnabled) continue;
           if (!matchReactionTriggerEmoji(ev.reactionType, settings.reactionTriggerEmojis)) continue;
           if (this.shouldIgnoreReactionTrigger?.(ev.msgId, ev.reactionType)) continue;
 
@@ -1581,9 +1828,48 @@ export class LarkMessageBridge {
     const nowSec = Date.now() / 1000;
     const dueGroups = [...this.pendingGroups.values()]
       .filter((g) => this.isGroupDue(settings, g, nowSec, force))
-      .sort((a, b) => a.msgs[0].id - b.msgs[0].id);
+      .sort(
+        (a, b) =>
+          (a.msgs[0]?.id ?? Number.MAX_SAFE_INTEGER) - (b.msgs[0]?.id ?? Number.MAX_SAFE_INTEGER) ||
+          a.firstSeenAt - b.firstSeenAt,
+      );
 
     for (const group of dueGroups) {
+      // Pure reaction-only reply to a tracked outbound inquiry: route directly to origin agent
+      if (group.msgs.length === 0) {
+        const reactions = group.inquiryReactions ?? [];
+        const allReactionsStale =
+          !force &&
+          reactions.every((r) => r.createTime > 0 && nowSec - r.createTime > STALE_SECONDS);
+        if (!group.matchedInquiry || reactions.length === 0 || allReactionsStale || !this.dispatchToInquiry) {
+          this.pendingGroups.delete(group.key);
+          continue;
+        }
+        const inquiryPrompt = buildInquiryReplyPrompt(
+          group.matchedInquiry,
+          [],
+          undefined,
+          reactions,
+        );
+        const inqRes = await this.dispatchToInquiry({
+          inquiry: group.matchedInquiry,
+          prompt: inquiryPrompt,
+          settings,
+          paths,
+        });
+        this.pendingGroups.delete(group.key);
+        if (inqRes.ok) {
+          console.log(
+            `[lark-inbox] routed ${reactions.length} inquiry reaction(s) from ${group.matchedInquiry.chatName || group.matchedInquiry.chatId} -> origin agent ${group.matchedInquiry.originAgentId}`,
+          );
+        } else {
+          console.warn(
+            `[lark-inbox] routing inquiry reaction(s) to origin agent ${group.matchedInquiry.originAgentId} failed (${inqRes.output}), dropping`,
+          );
+        }
+        continue;
+      }
+
       const allStale =
         !force &&
         !group.selfCommand &&
@@ -1817,6 +2103,7 @@ export class LarkMessageBridge {
           group.matchedInquiry,
           group.msgs,
           incomingQuotedMap,
+          group.inquiryReactions,
         );
         const inqRes = await this.dispatchToInquiry({
           inquiry: group.matchedInquiry,
