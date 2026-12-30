@@ -1316,24 +1316,80 @@ export default function contribute(server: PluginServerContext) {
     shouldIgnoreReactionTrigger: (msgId, reactionType) =>
       selfCommandReactions.hasActive(msgId) ||
       selfCommandReactions.isPluginAddedReaction(msgId, reactionType),
-    onPeerAiLoopDetected: async ({ batch, consecutiveRounds, maxRounds, matchedReasons }) => {
+    onPeerAiLoopDetected: async ({
+      batch,
+      consecutiveRounds,
+      maxRounds,
+      alreadySentLoopNotice,
+      noticeText,
+      matchedReasons,
+      settings: curSettings,
+      paths,
+    }) => {
       const boundAgentId = getActiveBoundAgentId(batch.chatId);
       const existingAgentId =
         boundAgentId ||
-        (settings.sessionMode === "shared"
-          ? settings.targetAgentId
+        (curSettings.sessionMode === "shared"
+          ? curSettings.targetAgentId
           : (chatRouter.getAgentIdForChat(batch.chatId) ?? ""));
       const latestMsg = batch.messages[batch.messages.length - 1];
       const preview = (latestMsg?.content || "").replace(/\s+/g, " ").trim().slice(0, 80);
       const senderLabel = latestMsg?.senderName || batch.chatName;
+
+      // Also notify the peer in the Feishu chat once per uninterrupted pure-AI loop so both sides
+      // know auto-reply is paused for human intervention (tagged with AI watermark so it won't reset
+      // the loop counter or trigger another peer AI round).
+      let peerNoticeStatus = alreadySentLoopNotice ? "（此前已在聊天框发送过人工介入提醒）" : "";
+      if (!alreadySentLoopNotice) {
+        try {
+          const acct = readLocalAccountInfo(paths, curSettings.region);
+          const effectiveReplyMode = resolveEffectiveReplyMode({
+            dbPath: paths.dbPath,
+            chatId: batch.chatId,
+            chatType: batch.chatType,
+            requestedMode: batch.recommendedReplyMode,
+            anchor: batch.anchor,
+          });
+          const effectiveQuoteMsgId =
+            batch.latestMsgId || (effectiveReplyMode === "quote" ? batch.anchor : "") || undefined;
+          const mentions = curSettings.mentionSenderInGroup
+            ? collectGroupMentions(
+                { chatType: batch.chatType, messages: batch.messages },
+                acct.userId,
+              )
+            : [];
+          const sendRes = await sendLarkReply(paths, curSettings.region, {
+            chatId: batch.chatId,
+            text: noticeText,
+            replyMode: effectiveReplyMode,
+            anchor: effectiveReplyMode === "thread" ? (batch.anchor || undefined) : undefined,
+            quoteMsgId: effectiveQuoteMsgId,
+            mentions,
+            aiWatermark: true,
+          });
+          if (sendRes.ok) {
+            peerNoticeStatus = "（已在聊天框提醒对方需人工介入）";
+          } else {
+            console.warn(
+              `[lark-inbox] failed to send peer AI loop notice to ${batch.chatName}: ${sendRes.output}`,
+            );
+            peerNoticeStatus = `（向对方发送提醒失败：${sendRes.output.slice(0, 60)}）`;
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.warn(`[lark-inbox] failed to send peer AI loop notice: ${errMsg}`);
+          peerNoticeStatus = `（向对方发送提醒失败：${errMsg.slice(0, 60)}）`;
+        }
+      }
+
       const reasoning =
         maxRounds <= 0
-          ? `检测到对方 AI 回复（${matchedReasons.join(", ") || "AI署名/水印"}），当前纯 AI 轮数上限为 0，已暂停自动回复，请人工介入确认。`
-          : `检测到纯 AI 连续交互已达 ${consecutiveRounds} 轮（上限 ${maxRounds} 轮），可能存在 AI 循环，已暂停自动回复，需要人工介入确认。`;
+          ? `检测到对方 AI 回复（${matchedReasons.join(", ") || "AI署名/水印"}），当前纯 AI 轮数上限为 0，已暂停自动回复，请人工介入确认。${peerNoticeStatus}`
+          : `检测到纯 AI 连续交互已达 ${consecutiveRounds} 轮（上限 ${maxRounds} 轮），可能存在 AI 循环，已暂停自动回复，需要人工介入确认。${peerNoticeStatus}`;
       const handoffSummary =
         maxRounds <= 0
-          ? `检测到对方 AI 回复，已暂停自动回复，需要人工介入确认。最新消息：「${preview || "（空）"}」。手动回复或确认发送后将继续正常交互。`
-          : `可能存在 AI 循环（纯 AI 连续来回已达 ${consecutiveRounds}/${maxRounds} 轮），已暂停自动回复，需要人工介入确认。对方最新消息：「${preview || "（空）"}」。中间任意一方真人回复后将自动重置轮数限制。`;
+          ? `检测到对方 AI 回复，已暂停自动回复，需要人工介入确认。${peerNoticeStatus}最新消息：「${preview || "（空）"}」。手动回复或确认发送后将继续正常交互。`
+          : `可能存在 AI 循环（纯 AI 连续来回已达 ${consecutiveRounds}/${maxRounds} 轮），已暂停自动回复，需要人工介入确认。${peerNoticeStatus}对方最新消息：「${preview || "（空）"}」。中间任意一方真人回复后将自动重置轮数限制。`;
       const { draft, merged } = store.upsertPending({
         chatId: batch.chatId,
         chatName: batch.chatName,

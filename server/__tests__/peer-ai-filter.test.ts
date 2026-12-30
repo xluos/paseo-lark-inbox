@@ -10,6 +10,8 @@ import {
   larkInboxSettings,
 } from "../../shared/contracts";
 import {
+  analyzePureAiExchange,
+  buildPeerAiLoopNoticeText,
   countConsecutivePureAiRounds,
   detectPeerAiAssistantMessage,
   LarkMessageBridge,
@@ -249,6 +251,28 @@ describe("peer AI assistant loop prevention (watermark + signature filter + 3-ro
       ),
       1,
     );
+
+    // 5. Loop notice sent by us counts as AI (does NOT reset rounds) and sets alreadySentLoopNotice=true
+    const noticeMsg: TimelineMessageForAiLoop = {
+      msgId: "our_loop_notice_1",
+      senderId: "me_1",
+      direction: "out",
+      content: appendAiReplyWatermark(buildPeerAiLoopNoticeText(3, 3)),
+    };
+    const afterNotice = analyzePureAiExchange(
+      [...threeRounds, noticeMsg, peerAi("m5", "收到，好的")],
+      { ...opts, excludeMsgIds: ["m5"] },
+    );
+    assert.equal(afterNotice.alreadySentLoopNotice, true);
+    assert.ok(afterNotice.consecutiveRounds >= 3);
+
+    // 6. After a human reply, alreadySentLoopNotice resets back to false
+    const afterHumanReset = analyzePureAiExchange(
+      [...threeRounds, noticeMsg, ourHuman("h2", "我真人来接管"), peerAi("m6", "好的")],
+      { ...opts, excludeMsgIds: ["m6"] },
+    );
+    assert.equal(afterHumanReset.alreadySentLoopNotice, false);
+    assert.equal(afterHumanReset.consecutiveRounds, 0);
   });
 
   it("allows up to 3 consecutive pure-AI rounds in bridge, pauses on 4th for human review, and resets after human reply", async () => {
@@ -300,13 +324,31 @@ describe("peer AI assistant loop prevention (watermark + signature filter + 3-ro
     });
 
     const dispatched: string[] = [];
-    const loopAlerts: Array<{ consecutiveRounds: number; maxRounds: number; latestMsgId: string }> = [];
+    const loopAlerts: Array<{
+      consecutiveRounds: number;
+      maxRounds: number;
+      alreadySentLoopNotice: boolean;
+      noticeText: string;
+      latestMsgId: string;
+    }> = [];
 
     const bridge = new LarkMessageBridge({
       getSettings: () => settings,
       findPendingDraftId: () => null,
-      onPeerAiLoopDetected: ({ batch, consecutiveRounds, maxRounds }) => {
-        loopAlerts.push({ consecutiveRounds, maxRounds, latestMsgId: batch.latestMsgId });
+      onPeerAiLoopDetected: ({
+        batch,
+        consecutiveRounds,
+        maxRounds,
+        alreadySentLoopNotice,
+        noticeText,
+      }) => {
+        loopAlerts.push({
+          consecutiveRounds,
+          maxRounds,
+          alreadySentLoopNotice,
+          noticeText,
+          latestMsgId: batch.latestMsgId,
+        });
       },
       dispatchToChat: async ({ prompt }) => {
         dispatched.push(prompt);
@@ -393,16 +435,43 @@ describe("peer AI assistant loop prevention (watermark + signature filter + 3-ro
       senderName: "同事甲",
       direction: "in",
       content: "好的谢谢！\n\n— AI代答",
-      createTime: now - 2,
+      createTime: now - 4,
     });
     await bridge.pollOnce(true);
     assert.equal(dispatched.length, 3, "4th pure-AI turn must NOT auto-dispatch");
     assert.equal(loopAlerts.length, 1);
-    assert.deepEqual(loopAlerts[0], {
-      consecutiveRounds: 3,
-      maxRounds: 3,
-      latestMsgId: "peer_ai_4",
+    assert.equal(loopAlerts[0]?.consecutiveRounds, 3);
+    assert.equal(loopAlerts[0]?.maxRounds, 3);
+    assert.equal(loopAlerts[0]?.alreadySentLoopNotice, false);
+    assert.equal(loopAlerts[0]?.latestMsgId, "peer_ai_4");
+    assert.match(loopAlerts[0]?.noticeText ?? "", /人工介入/);
+
+    // Simulate our chat notice sent to the peer (with AI watermark), then peer AI replies a 5th time
+    insertMsg({
+      msgId: "our_loop_notice_1",
+      senderId: "me_1",
+      senderName: "我",
+      direction: "out",
+      content: appendAiReplyWatermark(loopAlerts[0]!.noticeText),
+      createTime: now - 3,
+      agentSent: true,
     });
+    insertMsg({
+      msgId: "peer_ai_5_after_notice",
+      senderId: "peer_1",
+      senderName: "同事甲",
+      direction: "in",
+      content: "收到，已暂停\n\n— AI代答",
+      createTime: now - 2,
+    });
+    await bridge.pollOnce(true);
+    assert.equal(dispatched.length, 3, "5th pure-AI turn after notice must still NOT auto-dispatch");
+    assert.equal(loopAlerts.length, 2);
+    assert.equal(
+      loopAlerts[1]?.alreadySentLoopNotice,
+      true,
+      "must NOT send a duplicate chat notice to peer once already sent",
+    );
 
     // Human replies in between -> resets the 3-round limit!
     insertMsg({
@@ -414,7 +483,7 @@ describe("peer AI assistant loop prevention (watermark + signature filter + 3-ro
       createTime: now - 1,
     });
     insertMsg({
-      msgId: "peer_ai_5",
+      msgId: "peer_ai_6",
       senderId: "peer_1",
       senderName: "同事甲",
       direction: "in",
@@ -423,7 +492,7 @@ describe("peer AI assistant loop prevention (watermark + signature filter + 3-ro
     });
     await bridge.pollOnce(true);
     assert.equal(dispatched.length, 4, "peer AI message after human reply must be allowed again");
-    assert.equal(loopAlerts.length, 1);
+    assert.equal(loopAlerts.length, 2);
 
     db.close();
   });
