@@ -192,6 +192,7 @@ export const larkInboxSettings = defineSettings({
     includeBots: z.boolean().default(false),
     botAllowSenders: z.string().default(""),
     ignorePeerAiReplies: z.boolean().default(true),
+    peerAiMaxRounds: z.number().int().min(0).max(10).default(3),
     peerAiSignatureKeywords: z.string().default(DEFAULT_PEER_AI_SIGNATURE_KEYWORDS),
     debounceSeconds: z.number().min(0).max(120).default(8),
     maxWaitSeconds: z.number().min(0).max(300).default(20),

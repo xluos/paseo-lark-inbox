@@ -1316,6 +1316,52 @@ export default function contribute(server: PluginServerContext) {
     shouldIgnoreReactionTrigger: (msgId, reactionType) =>
       selfCommandReactions.hasActive(msgId) ||
       selfCommandReactions.isPluginAddedReaction(msgId, reactionType),
+    onPeerAiLoopDetected: async ({ batch, consecutiveRounds, maxRounds, matchedReasons }) => {
+      const boundAgentId = getActiveBoundAgentId(batch.chatId);
+      const existingAgentId =
+        boundAgentId ||
+        (settings.sessionMode === "shared"
+          ? settings.targetAgentId
+          : (chatRouter.getAgentIdForChat(batch.chatId) ?? ""));
+      const latestMsg = batch.messages[batch.messages.length - 1];
+      const preview = (latestMsg?.content || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      const senderLabel = latestMsg?.senderName || batch.chatName;
+      const reasoning =
+        maxRounds <= 0
+          ? `检测到对方 AI 回复（${matchedReasons.join(", ") || "AI署名/水印"}），当前纯 AI 轮数上限为 0，已暂停自动回复，请人工介入确认。`
+          : `检测到纯 AI 连续交互已达 ${consecutiveRounds} 轮（上限 ${maxRounds} 轮），可能存在 AI 循环，已暂停自动回复，需要人工介入确认。`;
+      const handoffSummary =
+        maxRounds <= 0
+          ? `检测到对方 AI 回复，已暂停自动回复，需要人工介入确认。最新消息：「${preview || "（空）"}」。手动回复或确认发送后将继续正常交互。`
+          : `可能存在 AI 循环（纯 AI 连续来回已达 ${consecutiveRounds}/${maxRounds} 轮），已暂停自动回复，需要人工介入确认。对方最新消息：「${preview || "（空）"}」。中间任意一方真人回复后将自动重置轮数限制。`;
+      const { draft, merged } = store.upsertPending({
+        chatId: batch.chatId,
+        chatName: batch.chatName,
+        chatType: batch.chatType,
+        anchor: batch.anchor,
+        latestMsgId: batch.latestMsgId,
+        replyMode: batch.recommendedReplyMode,
+        messages: batch.messages,
+        draftText: "",
+        reasoning,
+        suggestedAction: "reply",
+        decision: "need_human",
+        confidence: "high",
+        handoffSummary,
+        needsOwnerFollowUp: true,
+        agentId: existingAgentId,
+      });
+      scheduleBroadcast();
+      await server.notifications
+        .send({
+          title: `疑似 AI 循环，需人工介入：${senderLabel}（${batch.chatName}）`,
+          body: handoffSummary.slice(0, 220),
+          key: `lark-ai-loop-${draft.id}${merged ? "" : `-v${draft.version}`}`,
+          open: { type: "screen", screenId: "inbox", params: { draftId: draft.id, tab: "pending" } },
+          data: { kind: "draft", draftId: draft.id, tab: "pending" },
+        })
+        .catch(() => {});
+    },
     onOwnerManualReply: ({ chatId, anchor, parentId }) => {
       const res = store.dismissSupersededByOwnerReplyDetailed(chatId, anchor, parentId);
       if (res.cancelledProcessingAgentIds.length > 0) {

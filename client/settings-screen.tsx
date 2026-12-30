@@ -469,6 +469,21 @@ function SettingsEditor({
     return [...MAX_FOLLOW_UP_OPTIONS, { label: `${cur} 轮`, value: cur }];
   }, [settings.values.autoReplyMaxFollowUps]);
 
+  const peerAiMaxRoundsOptions = useMemo(() => {
+    const base = [
+      { label: "0 轮（遇对方 AI 直接需人工确认）", value: "0" },
+      { label: "最多 1 轮", value: "1" },
+      { label: "最多 2 轮", value: "2" },
+      { label: "最多 3 轮（默认）", value: "3" },
+      { label: "最多 5 轮", value: "5" },
+    ];
+    const cur = String(settings.values.peerAiMaxRounds);
+    if (base.some((o) => o.value === cur)) {
+      return base;
+    }
+    return [...base, { label: `最多 ${cur} 轮`, value: cur }];
+  }, [settings.values.peerAiMaxRounds]);
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -879,21 +894,34 @@ function SettingsEditor({
             />
           ) : null}
           <SettingsSwitch
-            label="自动跳过对方 AI 分身回复（防互刷）"
+            label="AI 交互防循环保护（限制连续互刷轮数）"
+            hint="纯 AI 连续来回达到上限后暂停自动回复并提醒人工介入，中间有真人回复自动重置"
             value={settings.values.ignorePeerAiReplies}
             disabled={settings.saving}
             onValueChange={(ignorePeerAiReplies) => void patch({ ignorePeerAiReplies })}
           />
           {settings.values.ignorePeerAiReplies ? (
-            <SettingsInput
-              label="对方 AI 署名过滤关键词（逗号分隔）"
-              hint="内置零宽水印自动识别；此处补充对方常见末尾署名"
-              initialValue={textDraft.peerAiSignatureKeywords}
-              placeholder="助手自动回复, AI 自动回复, AI 分身, 来自 AI, 由 AI"
-              onChangeText={(peerAiSignatureKeywords) =>
-                setTextDraft((d) => ({ ...d, peerAiSignatureKeywords }))
-              }
-            />
+            <>
+              <SettingsSelect
+                label="纯 AI 交互最多轮数"
+                value={String(settings.values.peerAiMaxRounds)}
+                options={peerAiMaxRoundsOptions}
+                disabled={settings.saving}
+                onValueChange={(v) => {
+                  const parsed = Number(v);
+                  void patch({ peerAiMaxRounds: Number.isFinite(parsed) ? parsed : 3 });
+                }}
+              />
+              <SettingsInput
+                label="对方 AI 署名识别关键词（逗号分隔）"
+                hint="内置零宽水印自动识别；此处补充对方常见末尾署名"
+                initialValue={textDraft.peerAiSignatureKeywords}
+                placeholder="助手自动回复, AI 自动回复, AI 分身, 来自 AI, 由 AI"
+                onChangeText={(peerAiSignatureKeywords) =>
+                  setTextDraft((d) => ({ ...d, peerAiSignatureKeywords }))
+                }
+              />
+            </>
           ) : null}
           <SettingsSwitch
             label="允许自测触发"

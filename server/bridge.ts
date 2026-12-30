@@ -32,6 +32,7 @@ import {
   queryMyNamesFromDb,
   queryNewReactionEvents,
   queryNewRows,
+  readChatTimeline,
   readMessageById,
   readMessagesByIds,
   readOwnerStyleSamples,
@@ -308,6 +309,114 @@ export function detectPeerAiAssistantMessage(
   }
 
   return { matched: false, reason: "" };
+}
+
+export interface TimelineMessageForAiLoop {
+  msgId: string;
+  senderId: string;
+  direction: "in" | "out";
+  content: string;
+  msgType?: number;
+}
+
+function buildOwnAiKeywordsCsv(
+  peerAiSignatureKeywords: string,
+  ownAiSignatures?: ReadonlyArray<string | undefined>,
+): string {
+  const extra: string[] = [];
+  for (const sig of ownAiSignatures ?? []) {
+    const cleaned = (sig || "").trim().replace(/^[-—–─=~·•*🤖✨\s]+/, "").trim();
+    if (cleaned) extra.push(cleaned);
+  }
+  if (extra.length === 0) return peerAiSignatureKeywords;
+  return peerAiSignatureKeywords ? `${peerAiSignatureKeywords}, ${extra.join(", ")}` : extra.join(", ");
+}
+
+/**
+ * Count completed consecutive pure-AI interaction rounds before the current incoming batch.
+ *
+ * Scans timeline messages from newest to oldest (excluding system messages and current batch msgIds):
+ * - Any human message (either our manual reply / human-confirmed inbox send without AI watermark/signature,
+ *   or a peer human message without AI watermark/signature) immediately stops scanning and resets the count.
+ * - Adjacent messages from the same AI side are collapsed into a single turn so multi-message bursts
+ *   count as one turn.
+ * - Returns the number of our AI turns in this uninterrupted pure-AI exchange segment.
+ */
+export function countConsecutivePureAiRounds(
+  timelineMessages: ReadonlyArray<TimelineMessageForAiLoop>,
+  options: {
+    myUserId?: string;
+    excludeMsgIds?: ReadonlyArray<string> | ReadonlySet<string>;
+    peerAiSignatureKeywords: string;
+    ownAiSignatures?: ReadonlyArray<string | undefined>;
+  },
+): number {
+  const myUserId = (options.myUserId || "").trim();
+  const excludeSet =
+    options.excludeMsgIds instanceof Set
+      ? options.excludeMsgIds
+      : Array.isArray(options.excludeMsgIds)
+        ? new Set(options.excludeMsgIds.filter(Boolean))
+        : new Set<string>(options.excludeMsgIds ?? []);
+  const ownKeywordsCsv = buildOwnAiKeywordsCsv(
+    options.peerAiSignatureKeywords,
+    options.ownAiSignatures,
+  );
+
+  const reversedSides: Array<"our_ai" | "peer_ai"> = [];
+  for (let i = timelineMessages.length - 1; i >= 0; i--) {
+    const m = timelineMessages[i];
+    if (!m) continue;
+    if (m.msgType === 6 || SYSTEM_SENDER_IDS.has(m.senderId)) continue;
+    if (m.msgId && excludeSet.has(m.msgId)) continue;
+
+    const isOwn = m.direction === "out" || (Boolean(myUserId) && m.senderId === myUserId);
+    if (isOwn) {
+      if (detectPeerAiAssistantMessage(m.content, ownKeywordsCsv).matched) {
+        reversedSides.push("our_ai");
+      } else {
+        break;
+      }
+    } else {
+      if (detectPeerAiAssistantMessage(m.content, options.peerAiSignatureKeywords).matched) {
+        reversedSides.push("peer_ai");
+      } else {
+        break;
+      }
+    }
+  }
+
+  let ourAiTurns = 0;
+  let prevSide: "our_ai" | "peer_ai" | null = null;
+  for (let i = reversedSides.length - 1; i >= 0; i--) {
+    const side = reversedSides[i];
+    if (side !== prevSide) {
+      if (side === "our_ai") ourAiTurns += 1;
+      prevSide = side;
+    }
+  }
+  return ourAiTurns;
+}
+
+export function countConsecutivePureAiRoundsFromDb(
+  dbPath: string,
+  options: {
+    chatId: string;
+    anchor?: string;
+    myUserId?: string;
+    excludeMsgIds?: ReadonlyArray<string> | ReadonlySet<string>;
+    peerAiSignatureKeywords: string;
+    ownAiSignatures?: ReadonlyArray<string | undefined>;
+    limit?: number;
+  },
+): number {
+  if (!dbPath || !existsSync(dbPath) || !options.chatId) return 0;
+  const timeline = readChatTimeline(dbPath, options.chatId, {
+    limit: options.limit ?? 40,
+    anchor: options.anchor?.trim() || undefined,
+    myUserId: options.myUserId,
+  });
+  return countConsecutivePureAiRounds(timeline.messages, options);
 }
 
 interface PendingSelfCommand {
@@ -956,6 +1065,14 @@ export class LarkMessageBridge {
     paths: ResolvedPaths;
   }) => Promise<void> | void;
   private shouldIgnoreReactionTrigger?: (msgId: string, reactionType: string) => boolean;
+  private onPeerAiLoopDetected?: (input: {
+    batch: RecentBatchContext;
+    consecutiveRounds: number;
+    maxRounds: number;
+    matchedReasons: string[];
+    settings: LarkInboxSettings;
+    paths: ResolvedPaths;
+  }) => Promise<void> | void;
   private onStatusChange: () => void;
 
   constructor(options: {
@@ -1029,6 +1146,14 @@ export class LarkMessageBridge {
       paths: ResolvedPaths;
     }) => Promise<void> | void;
     shouldIgnoreReactionTrigger?: (msgId: string, reactionType: string) => boolean;
+    onPeerAiLoopDetected?: (input: {
+      batch: RecentBatchContext;
+      consecutiveRounds: number;
+      maxRounds: number;
+      matchedReasons: string[];
+      settings: LarkInboxSettings;
+      paths: ResolvedPaths;
+    }) => Promise<void> | void;
     dispatchToChat: (input: {
       chatId: string;
       chatName: string;
@@ -1056,6 +1181,7 @@ export class LarkMessageBridge {
     this.hasRecentChatAffinity = options.hasRecentChatAffinity;
     this.onCancelInflight = options.onCancelInflight;
     this.shouldIgnoreReactionTrigger = options.shouldIgnoreReactionTrigger;
+    this.onPeerAiLoopDetected = options.onPeerAiLoopDetected;
     this.dispatchToChat = options.dispatchToChat;
     this.onStatusChange = options.onStatusChange;
   }
@@ -1524,21 +1650,6 @@ export class LarkMessageBridge {
           continue;
         }
 
-        if (!isOwn && !matchedInquiry && settings.ignorePeerAiReplies) {
-          const peerAi = detectPeerAiAssistantMessage(
-            msg.content,
-            settings.peerAiSignatureKeywords,
-          );
-          if (peerAi.matched) {
-            console.log(
-              `[lark-inbox] skipped peer AI reply (${peerAi.reason}): ${msg.senderName || msg.senderId} (chat=${msg.chatName || msg.chatId})`,
-            );
-            this.rowInfo.set(msg.id, { msgId: msg.msgId, createTime: msg.createTime });
-            this.scannedId = msg.id;
-            continue;
-          }
-        }
-
         if (!isOwn && !isBotSenderAllowed(settings, msg, matchedInquiry)) {
           this.loadBotCache(paths.botCachePath);
           let isBot = this.botCache.get(msg.senderId);
@@ -1968,6 +2079,47 @@ export class LarkMessageBridge {
         } catch (err) {
           console.warn(
             `[lark-inbox] checkOwnerResponded (pre) failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      // Pure-AI loop guard: allow up to peerAiMaxRounds (default 3) consecutive pure-AI exchanges
+      // so manually triggered peer AI messages still get answered; reset automatically once any human
+      // replies in between. Once the limit is reached, pause auto-reply and alert the owner for human review.
+      if (!group.selfCommand && !group.isOwnerSelfTrigger && settings.ignorePeerAiReplies) {
+        const peerAiMatches = group.msgs.map((m) =>
+          detectPeerAiAssistantMessage(m.content, settings.peerAiSignatureKeywords),
+        );
+        const allPeerAi = peerAiMatches.length > 0 && peerAiMatches.every((r) => r.matched);
+        if (allPeerAi) {
+          const maxRounds = settings.peerAiMaxRounds ?? 3;
+          const acct = readLocalAccountInfo(paths, settings.region);
+          const consecutiveRounds = countConsecutivePureAiRoundsFromDb(paths.dbPath, {
+            chatId: latest.chatId,
+            anchor: latest.anchor,
+            myUserId: acct.userId,
+            excludeMsgIds: batchMsgIds,
+            peerAiSignatureKeywords: settings.peerAiSignatureKeywords,
+            ownAiSignatures: [settings.autoReplySignature, settings.outboundSendSignature],
+          });
+          const matchedReasons = [...new Set(peerAiMatches.map((r) => r.reason).filter(Boolean))];
+          if (consecutiveRounds >= maxRounds) {
+            console.log(
+              `[lark-inbox] paused peer AI reply (possible AI loop: ${consecutiveRounds}/${maxRounds} consecutive pure-AI rounds, ${matchedReasons.join(", ")}) in ${latest.chatName || latest.chatId}`,
+            );
+            await this.onPeerAiLoopDetected?.({
+              batch: batchContext,
+              consecutiveRounds,
+              maxRounds,
+              matchedReasons,
+              settings,
+              paths,
+            });
+            this.pendingGroups.delete(group.key);
+            continue;
+          }
+          console.log(
+            `[lark-inbox] allowing peer AI message (round ${consecutiveRounds + 1}/${maxRounds}, ${matchedReasons.join(", ")}) in ${latest.chatName || latest.chatId}`,
           );
         }
       }
