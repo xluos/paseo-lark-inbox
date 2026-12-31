@@ -212,9 +212,22 @@ export function LarkInboxScreen({ theme, host, layout, params, navigation }: Plu
       const pendingDrafts = sorted.filter((d) => d.status === "pending");
       const latestDraft = processingDrafts[0] ?? pendingDrafts[0] ?? sorted[0];
       const lastMsg = latestDraft.messages[latestDraft.messages.length - 1];
+      const attachmentFallback = [
+        latestDraft.images && latestDraft.images.length > 0
+          ? `[图片×${latestDraft.images.length}]`
+          : "",
+        latestDraft.files && latestDraft.files.length > 0
+          ? `[文件×${latestDraft.files.length}]`
+          : "",
+        latestDraft.forwardMsgIds && latestDraft.forwardMsgIds.length > 0
+          ? `[${latestDraft.forwardMerge ? "合并转发" : "转发"}×${latestDraft.forwardMsgIds.length}]`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
       const previewSource = lastMsg
         ? `${latestDraft.chatType !== "p2p" && lastMsg.senderName ? `${lastMsg.senderName}: ` : ""}${cleanMessageText(lastMsg.content)}`
-        : latestDraft.draftText || latestDraft.reasoning || "查看详情";
+        : latestDraft.draftText || attachmentFallback || latestDraft.reasoning || "查看详情";
 
       groups.push({
         chatId,

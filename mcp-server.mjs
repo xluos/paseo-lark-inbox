@@ -17,9 +17,9 @@ const SERVER_INFO = {
 
 const INSTRUCTIONS = [
   "飞书查群、读消息、看图与以本人身份发消息工具（通过 paseo-lark-inbox 本地 IPC 接入，不含后台回流监控）：",
-  "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、去群里问问题、查聊天记录或看群内截图时，统一使用本 MCP 提供的 `lark_bound_chats`、`lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
+  "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、发图片/截图、发文件、转发消息、去群里问问题、查聊天记录或看群内截图时，统一使用本 MCP 提供的 `lark_bound_chats`、`lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
   "- 当主人说「发到群里」「看下群里消息」等未点名具体群名时，先调 `lark_bound_chats` 查看当前工作目录已绑定的飞书会话。",
-  "- `lark_ask_chat` 会以主人本人身份免确认发出（自动附带配置的末尾署名，不开启后台回流追踪）并返回 `msg_id`。",
+  "- `lark_ask_chat` 支持发送纯文本（`markdown: false`）、Markdown 富文本（默认 `markdown: true`）、本地图片/截图（`images`）、本地文件（`files`）以及消息转发（`forwardMsgIds` / `forwardMerge`），可单独发图/发文件/转发，也可搭配正文一次发出；以主人本人身份免确认直发（正文自动附带配置的末尾署名，不开启后台回流追踪）并返回 `msg_id`。",
   "- 发完消息后如果需要查看对方后续回复，调用 `lark_read_messages(chatId, afterMsgId=msg_id)` 拉取该消息之后的新消息即可。",
   "- 聊天记录中出现 `[图片]` 或截图时，先从 `lark_read_messages` 拿到对应 `msg_id`，再调 `lark_download_message_image` 下载到本地后直接读图查看。",
   "- 群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，简短自然，不要客服腔。",
@@ -117,7 +117,7 @@ const TOOLS = [
   {
     name: "lark_ask_chat",
     description:
-      "以主人本人身份向指定飞书群聊或联系人发消息/提问（自动附带配置的末尾署名，不做后台回流监听）。返回 sent msg_id，后续可用 lark_read_messages(chatId, afterMsgId) 查看对方回复。",
+      "以主人本人身份向指定飞书群聊或联系人发消息/提问，支持纯文本、Markdown 富文本、本地图片/截图、本地文件及消息转发（可单独发附件/转发，也可搭配正文一起发送；正文自动附带配置的末尾署名，不做后台回流监听）。返回 sent msg_id，后续可用 lark_read_messages(chatId, afterMsgId) 查看对方回复。",
     inputSchema: {
       type: "object",
       properties: {
@@ -127,7 +127,32 @@ const TOOLS = [
         },
         text: {
           type: "string",
-          description: "要发送的消息正文（以主人第一人称真人飞书口语表达，简短自然、不要客服腔）",
+          description:
+            "可选：要发送的消息正文（以主人第一人称真人飞书口语表达，简短自然、不要客服腔）；仅发图片/文件/转发时可省略",
+        },
+        markdown: {
+          type: "boolean",
+          description:
+            "可选：正文是否按 Markdown 富文本（代码块、列表、引用、标题、加粗、斜体、链接）发送，默认 true；传 false 按纯文本发送",
+        },
+        images: {
+          type: "array",
+          description: "可选：要发送的本地图片路径数组（支持多张、支持 ~ 与 file:// 路径）",
+          items: { type: "string" },
+        },
+        files: {
+          type: "array",
+          description: "可选：要发送的本地文件路径数组（支持多个、单文件上限 100MB、支持 ~ 与 file:// 路径）",
+          items: { type: "string" },
+        },
+        forwardMsgIds: {
+          type: "array",
+          description: "可选：要转发到目标会话的原消息 msg_id 数组（默认逐条转发；配合 forwardMerge=true 合并转发）",
+          items: { type: "string" },
+        },
+        forwardMerge: {
+          type: "boolean",
+          description: "可选：转发多条消息时是否合并为一条聊天记录转发（消息需来自同一会话），默认 false",
         },
         chatName: {
           type: "string",
@@ -169,7 +194,7 @@ const TOOLS = [
           description: "可选：给主人看的发送目的/背景说明",
         },
       },
-      required: ["chatId", "text"],
+      required: ["chatId"],
       additionalProperties: false,
     },
   },
@@ -306,11 +331,18 @@ async function handleRequest(msg) {
       typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : process.cwd();
 
     try {
-      const { statusCode, data } = await callIpcAction({
-        action,
-        ...args,
-        cwd: callerCwd,
-      });
+      const hasUploads =
+        action === "ask_chat" &&
+        ((Array.isArray(args.images) && args.images.length > 0) ||
+          (Array.isArray(args.files) && args.files.length > 0));
+      const { statusCode, data } = await callIpcAction(
+        {
+          action,
+          ...args,
+          cwd: callerCwd,
+        },
+        hasUploads ? 180_000 : 60_000,
+      );
 
       if (statusCode >= 400 || data?.ok === false) {
         const errText = data?.error || data?.text || `IPC 调用失败 (HTTP ${statusCode})`;

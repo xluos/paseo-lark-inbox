@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import path from "node:path";
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -35,6 +36,8 @@ import {
   extractInlineAtMentionNames,
   fetchFullCardMessagesByIds,
   fetchMessagesByIds,
+  forwardLarkMessages,
+  normalizeAttachmentPaths,
   parseLarkOnlineSearchOutput,
   pullSelfReactionsForMessages,
   queryChatMetaBatch,
@@ -80,12 +83,40 @@ export const GENERAL_LARK_TOOL_NAMES = new Set([
 
 export const GENERAL_AGENT_LARK_HINT = [
   "飞书发消息与查群规范（由 paseo-lark-inbox 插件注入）：",
-  "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、去某个群里问问题、或查飞书聊天记录时，统一使用插件提供的 `lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`、`lark_untrack_chat` 工具，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
+  "- 凡是主人让你以本人身份给飞书联系人或群聊发消息、发图片/截图、发文件、转发消息、去某个群里问问题、或查飞书聊天记录时，统一使用插件提供的 `lark_search_chats`、`lark_read_messages`、`lark_download_message_image`、`lark_ask_chat`、`lark_untrack_chat` 工具，严禁改用 `lark-im`（`lark-cli im`）或终端直接执行 `lark send`。",
   "- 搜群时 `lark_search_chats` 默认只返回已配置白名单群和当前工作区绑定群；若主人在当前会话里明确点名了某个具体群聊或联系人（如「发到【XX群】里」），默认未搜到时可传 `includeNonWhitelisted: true`（必要时配合 `online: true`）放宽搜索并用 `lark_ask_chat` 发出（未点名具体群时不要主动搜非白名单群）。",
   "- 当聊天记录中出现 `[图片]` 或截图时，可先从 `lark_read_messages` 拿到对应消息的 `msg_id`，再调用 `lark_download_message_image` 下载到本地后直接读图查看。",
-  "- 调用 `lark_ask_chat` 会直接以主人身份发送（自动附带配置的末尾署名），且发出后默认自动追踪对方回复并回流唤醒当前会话；若对方只是回「好/收到/我看下/稍等」等过渡确认、后续还会回来验收或反馈，请**不要**过早调用 `lark_untrack_chat`；只有事项彻底完结时才传 `trackReply: false` 或调用 `lark_untrack_chat` 停止追踪。群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，不要客服腔。",
+  "- 调用 `lark_ask_chat` 支持发送纯文本（`markdown: false`）、Markdown 富文本（默认 `markdown: true`）、本地图片/截图（`images: [路径...]`）、本地文件（`files: [路径...]`）以及消息转发（`forwardMsgIds` / `forwardMerge`），可单独发图/发文件/转发，也可与正文一次发出；发出时以主人身份免确认直发（正文自动附带配置的末尾署名），且默认自动追踪对方回复并回流唤醒当前会话；若对方只是回「好/收到/我看下/稍等」等过渡确认、后续还会回来验收或反馈，请**不要**过早调用 `lark_untrack_chat`；只有事项彻底完结时才传 `trackReply: false` 或调用 `lark_untrack_chat` 停止追踪。群聊需要 @ 某人时可直接写「@姓名」或在 `mentions` 中传 `{ name }`；文案保持真人飞书口语，不要客服腔。",
   "- 若当前回合由外部飞书来信（`<feishu_messages>`）经前置路由分派到本会话，请调用 `lark_upsert_draft` 提交回复草稿（严禁在该回合直接调用 `lark_ask_chat` 外发）。",
 ].join("\n");
+
+export function formatOutboundContentSummary(input: {
+  text?: string;
+  images?: string[];
+  files?: string[];
+  forwardMsgIds?: string[];
+  forwardMerge?: boolean;
+}): string {
+  const parts: string[] = [];
+  const trimmedText = (input.text ?? "").trim();
+  if (trimmedText) parts.push(trimmedText);
+  if (input.images && input.images.length > 0) {
+    const names = input.images.map((p) => path.basename(p) || p);
+    parts.push(`[图片: ${names.join(", ")}]`);
+  }
+  if (input.files && input.files.length > 0) {
+    const names = input.files.map((p) => path.basename(p) || p);
+    parts.push(`[文件: ${names.join(", ")}]`);
+  }
+  if (input.forwardMsgIds && input.forwardMsgIds.length > 0) {
+    parts.push(
+      input.forwardMerge
+        ? `[合并转发 ${input.forwardMsgIds.length} 条消息]`
+        : `[转发 ${input.forwardMsgIds.length} 条消息]`,
+    );
+  }
+  return parts.join(" ");
+}
 
 export interface AgentBindingContext {
   agentId?: string | null;
@@ -276,7 +307,7 @@ export const LARK_ASSISTANT_SYSTEM_PROMPT = [
   "   - `decision=\"handoff_ack\"`（`suggestedAction=\"reply\"`）：**仅当上下文明确提示主人开启了「转达真人占位兜底」时才可选用**；关闭时严禁选用此项，请改用 `need_human`。",
   "   - `decision=\"react_only\"`（`suggestedAction=\"react\"` + `reactionType`）：当对方发来轻量进度同步/致谢/确认（如「已合码」「搞定了」「我来跟进」「收到谢谢」），**发文字显得多余、但纯忽略又不够礼貌**时，可选此项并指定 `reactionType`（`OK` / `THUMBSUP` / `DONE` / `THANKS` / `JIAYI` / `APPLAUSE` / `HEART`），`draftText` 留空即可。",
   "   - `decision=\"ignore\"`（`suggestedAction=\"ignore\"`）：纯寒暄收尾（如「好的谢谢」「收到」）、系统通知、与主人无关的群聊闲聊，或已转达过且无需继续回复的补充消息。",
-  "6. 当主人发来修改意见要求重写某条草稿时，按需补充排查并重新调用 `lark_upsert_draft` 刷新同一会话/话题的草稿。",
+  "6. 当主人发来修改意见要求重写某条草稿时，按需补充排查并重新调用 `lark_upsert_draft` 刷新同一会话/话题的草稿；如需随回复附上截图或文件，可在 `lark_upsert_draft` 中传 `images` / `files`（或用 `markdown: false` 发送纯文本）。",
   "",
   HUMAN_STYLE_RULES,
   "",
@@ -440,6 +471,7 @@ export function createLarkAgentTools(deps: {
   chatRouter?: Pick<ChatAgentRouter, "listArchivedSessions" | "getArchivedSession">;
   resolveProjectId?: (workspaceId: string) => Promise<string | null>;
   sendReply?: typeof sendLarkReply;
+  forwardMessages?: typeof forwardLarkMessages;
   addReaction?: typeof addLarkReaction;
   pullSelfReactions?: typeof pullSelfReactionsForMessages;
   downloadMessageImages?: typeof downloadLarkMessageImages;
@@ -461,6 +493,7 @@ export function createLarkAgentTools(deps: {
   isExternalIncomingTurn?: (agentId: string) => boolean;
 }) {
   const sendReplyFn = deps.sendReply ?? sendLarkReply;
+  const forwardMessagesFn = deps.forwardMessages ?? forwardLarkMessages;
   const addReactionFn = deps.addReaction ?? addLarkReaction;
   const pullSelfReactionsFn = deps.pullSelfReactions ?? pullSelfReactionsForMessages;
   const downloadMessageImagesFn = deps.downloadMessageImages ?? downloadLarkMessageImages;
@@ -1125,7 +1158,19 @@ export function createLarkAgentTools(deps: {
       anchor: z.string().default("").describe("话题根消息 ID，非话题留空"),
       latestMsgId: z.string().optional().describe("最新一条原消息 msg_id"),
       replyMode: ReplyModeSchema.optional().describe("回复方式：direct | quote | thread"),
-      draftText: z.string().describe("直接发给对方的纯文本回复（第一视角飞书日常口语，极简清晰、禁止大段文字：常规 1~2 句/50~100 字内，复杂排查最多 3~4 句短话且换行隔开，禁用 Markdown 加粗/报告体/客服套话；建议忽略或无准确信息需真人回答（need_human）时留空，切勿写「稍等我一会儿看下跟你说」类空头占位语）"),
+      draftText: z.string().describe("直接发给对方的回复正文（第一视角飞书日常口语，极简清晰、禁止大段文字：常规 1~2 句/50~100 字内，复杂排查最多 3~4 句短话且换行隔开，禁用 Markdown 加粗/报告体/客服套话；建议忽略、仅发图片/文件、或无准确信息需真人回答（need_human）时留空，切勿写「稍等我一会儿看下跟你说」类空头占位语）"),
+      markdown: z
+        .boolean()
+        .optional()
+        .describe("可选：正文是否按 Markdown 富文本发送（默认 true；传 false 按纯文本发送）"),
+      images: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("可选：随草稿附带的本地图片路径列表（支持多张、支持 ~ 与 file:// 路径）"),
+      files: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("可选：随草稿附带的本地文件路径列表（支持多个、单文件上限 100MB、支持 ~ 与 file:// 路径）"),
       reasoning: z.string().default("").describe("只给主人看的排查摘要（可写文件路径、代码逻辑、日志/配置证据及判断理由）"),
       suggestedAction: SuggestedActionSchema.default("reply").describe("建议动作：reply（文字回复）、react（仅贴表情回应）或 ignore（忽略）"),
       reactionType: LarkReactionTypeSchema.optional().describe(
@@ -1297,6 +1342,8 @@ export function createLarkAgentTools(deps: {
         }
       }
 
+      const normalizedImages = normalizeAttachmentPaths(input.images, agent?.cwd);
+      const normalizedFiles = normalizeAttachmentPaths(input.files, agent?.cwd);
       const { draft, merged } = deps.store.upsertPending({
         chatId: input.chatId,
         chatName,
@@ -1306,6 +1353,9 @@ export function createLarkAgentTools(deps: {
         replyMode,
         messages,
         draftText: input.draftText,
+        ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
+        ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+        ...(normalizedFiles.length > 0 ? { files: normalizedFiles } : {}),
         reasoning: input.reasoning,
         suggestedAction: normalizedSuggestedAction,
         reactionType: normalizedReactionType,
@@ -1389,15 +1439,22 @@ export function createLarkAgentTools(deps: {
           }
           deps.store.markFailed(draft.id, `自动贴表情失败，已退回人工确认: ${reactRes.output}`);
         }
-      } else if (input.draftText.trim() && autoEval.allow) {
+      } else if (
+        (input.draftText.trim() || normalizedImages.length > 0 || normalizedFiles.length > 0) &&
+        autoEval.allow
+      ) {
         const acct = readLocalAccountInfo(paths, settings.region);
         const mentions = settings.mentionSenderInGroup
           ? collectGroupMentions(draft, acct.userId)
           : [];
+        const hasDraftText = draft.draftText.trim().length > 0;
         const sig = settings.autoReplySignature.trim();
         const trimmedDraft = draft.draftText.trimEnd();
-        const textToSend =
-          sig && !trimmedDraft.endsWith(sig) ? `${trimmedDraft}\n\n${sig}` : draft.draftText;
+        const textToSend = hasDraftText
+          ? sig && !trimmedDraft.endsWith(sig)
+            ? `${trimmedDraft}\n\n${sig}`
+            : draft.draftText
+          : "";
         // Guardrail: never let replyMode="thread" create a brand-new Feishu topic on a normal
         // top-level/quoted message, while still allowing replies inside topic_groups or
         // already-existing normal-group threads.
@@ -1413,11 +1470,15 @@ export function createLarkAgentTools(deps: {
         const sendRes = await sendReplyFn(paths, settings.region, {
           chatId: draft.chatId,
           text: textToSend,
+          ...(draft.markdown !== undefined ? { markdown: draft.markdown } : {}),
+          ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+          ...(normalizedFiles.length > 0 ? { files: normalizedFiles } : {}),
+          ...(agent?.cwd ? { cwd: agent.cwd } : {}),
           replyMode: effectiveReplyMode,
           anchor: effectiveReplyMode === "thread" ? (draft.anchor || undefined) : undefined,
           quoteMsgId: effectiveQuoteMsgId,
           mentions,
-          aiWatermark: true,
+          aiWatermark: hasDraftText,
         });
 
         if (sendRes.ok) {
@@ -1432,6 +1493,11 @@ export function createLarkAgentTools(deps: {
               selfCommandMsgId: recent?.selfCommandMsgId,
             });
           }
+          const summaryPreview = formatOutboundContentSummary({
+            text: draft.draftText,
+            images: normalizedImages,
+            files: normalizedFiles,
+          });
           const autoNotifTitle =
             draft.decision === "handoff_ack"
               ? `需你接管（AI 已先行转达）：${draft.chatName}`
@@ -1440,8 +1506,8 @@ export function createLarkAgentTools(deps: {
                 : `已自动回复飞书：${draft.chatName}`;
           const autoNotifBody =
             draft.decision === "handoff_ack"
-              ? (draft.handoffSummary || draft.reasoning || draft.draftText).slice(0, 220)
-              : draft.draftText.slice(0, 180);
+              ? (draft.handoffSummary || draft.reasoning || summaryPreview).slice(0, 220)
+              : summaryPreview.slice(0, 180);
 
           await deps.server.notifications
             .send({
@@ -1461,6 +1527,8 @@ export function createLarkAgentTools(deps: {
               confidence: draft.confidence ?? null,
               reason: autoEval.reason,
               draftId: draft.id,
+              msgId: sendRes.msgId || null,
+              msgIds: sendRes.msgIds ?? (sendRes.msgId ? [sendRes.msgId] : []),
               output: sendRes.output,
             },
           };
@@ -1488,9 +1556,14 @@ export function createLarkAgentTools(deps: {
         draft.decision === "handoff_ack" || draft.decision === "need_human"
           ? `需你亲自处理：${senderLabel}（${draft.chatName}）`
           : `待确认飞书回复：${senderLabel}（${draft.chatName}）`;
+      const pendingPreview = formatOutboundContentSummary({
+        text: draft.draftText,
+        images: normalizedImages,
+        files: normalizedFiles,
+      });
       const notifBody =
         draft.handoffSummary ||
-        draft.draftText.trim() ||
+        pendingPreview ||
         draft.reasoning.trim() ||
         "点击查看详情并确认是否回复";
 
@@ -1522,12 +1595,39 @@ export function createLarkAgentTools(deps: {
   const askChatTool = defineAgentTool({
     name: "lark_ask_chat",
     description:
-      "以主人身份向指定飞书群聊或联系人发消息/提问（发消息相关操作统一用此工具，不要用 lark-im 或终端 lark send）。由主人主动发起，免确认直接发出并自动附带配置的末尾署名；发出后自动追踪回复并在对方回复时回流唤醒当前会话。",
+      "以主人身份向指定飞书群聊或联系人发消息/提问（发消息、发图片、发文件、转发消息统一用此工具，不要用 lark-im 或终端 lark send）。支持纯文本、Markdown 富文本、图片（单/多张）、文件（单/多个）及消息转发（逐条/合并），可单独发送附件或与正文组合发送；由主人主动发起，免确认直发并在正文末尾附带配置的署名，发出后自动追踪回复并在对方回复时回流唤醒当前会话。",
     input: z.object({
       chatId: z.string().min(1).describe("目标飞书会话纯数字 chat_id（先调用 lark_search_chats 获取）"),
       chatName: z.string().optional().describe("可选：目标会话名称（若本地库无记录时用于展示）"),
       chatType: ChatTypeSchema.optional().describe("可选：会话类型 p2p | group | topic_group（从 lark_search_chats 返回获取）"),
-      text: z.string().min(1).describe("要发送的消息正文（以主人第一人称真人飞书口语表达，简短自然、不要客服腔）"),
+      text: z
+        .string()
+        .optional()
+        .describe(
+          "可选：要发送的消息正文（以主人第一人称真人飞书口语表达，简短自然、不要客服腔）；仅发图片/文件/转发时可省略或留空，也可与 images/files/forwardMsgIds 搭配发送",
+        ),
+      markdown: z
+        .boolean()
+        .optional()
+        .describe(
+          "可选：正文是否按 Markdown 富文本（支持代码块、列表、引用、标题、加粗、斜体、链接）发送，默认 true；传 false 时按普通纯文本发送",
+        ),
+      images: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("可选：要发送的本地图片路径数组（支持多张、支持 ~ 与 file:// 路径），会逐张上传并发送图片消息"),
+      files: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("可选：要发送的本地文件路径数组（支持多个、单文件上限 100MB、支持 ~ 与 file:// 路径），会逐个上传并发送文件消息"),
+      forwardMsgIds: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("可选：要转发到目标会话的原消息 msg_id 数组（默认逐条转发；配合 forwardMerge=true 可合并为一条聊天记录转发）"),
+      forwardMerge: z
+        .boolean()
+        .optional()
+        .describe("可选：转发多条消息时是否合并为一条聊天记录转发（消息需来自同一会话），默认 false"),
       mentions: z
         .array(
           z.object({
@@ -1572,6 +1672,32 @@ export function createLarkAgentTools(deps: {
           },
         };
       }
+
+      const rawText = input.text ?? "";
+      const hasText = rawText.trim().length > 0;
+      const normalizedImages = normalizeAttachmentPaths(input.images, agent?.cwd);
+      const normalizedFiles = normalizeAttachmentPaths(input.files, agent?.cwd);
+      const cleanForwardMsgIds = [
+        ...new Set((input.forwardMsgIds ?? []).map((id) => id.trim()).filter(Boolean)),
+      ];
+      const forwardMerge = Boolean(input.forwardMerge);
+
+      if (
+        !hasText &&
+        normalizedImages.length === 0 &&
+        normalizedFiles.length === 0 &&
+        cleanForwardMsgIds.length === 0
+      ) {
+        return {
+          text: "发送失败：请至少提供 text、images、files 或 forwardMsgIds 之一。",
+          structuredContent: {
+            status: "failed",
+            chatId: input.chatId,
+            reason: "empty_payload",
+          },
+        };
+      }
+
       const settings = deps.getSettings();
       const paths = resolvePaths(settings);
       const acct = readLocalAccountInfo(paths, settings.region);
@@ -1615,6 +1741,13 @@ export function createLarkAgentTools(deps: {
       });
       const effectiveQuoteMsgId =
         effectiveReplyMode === "quote" ? (quoteMsgId || effectiveAnchor || undefined) : undefined;
+      const summaryText = formatOutboundContentSummary({
+        text: rawText,
+        images: normalizedImages,
+        files: normalizedFiles,
+        forwardMsgIds: cleanForwardMsgIds,
+        forwardMerge,
+      });
       const { draft } = deps.store.upsertPending({
         chatId: input.chatId,
         chatName,
@@ -1623,7 +1756,12 @@ export function createLarkAgentTools(deps: {
         latestMsgId: effectiveQuoteMsgId || "",
         replyMode: effectiveReplyMode,
         messages: [],
-        draftText: input.text,
+        draftText: rawText,
+        ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
+        ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+        ...(normalizedFiles.length > 0 ? { files: normalizedFiles } : {}),
+        ...(cleanForwardMsgIds.length > 0 ? { forwardMsgIds: cleanForwardMsgIds } : {}),
+        ...(cleanForwardMsgIds.length > 0 && forwardMerge ? { forwardMerge: true } : {}),
         reasoning: input.reason.trim() || `由当前会话发起外发飞书消息（目标：${chatName}）`,
         suggestedAction: "reply",
         decision: "auto_answer",
@@ -1633,23 +1771,76 @@ export function createLarkAgentTools(deps: {
         agentId: agent.id,
       });
 
-      const sig = settings.outboundSendSignature.trim();
-      const trimmed = input.text.trimEnd();
-      const textToSend = sig && !trimmed.endsWith(sig) ? `${trimmed}\n\n${sig}` : input.text;
-      const sendRes = await sendReplyFn(paths, settings.region, {
-        chatId: input.chatId,
-        text: textToSend,
-        replyMode: effectiveReplyMode,
-        anchor: effectiveReplyMode === "thread" ? (effectiveAnchor || undefined) : undefined,
-        quoteMsgId: effectiveQuoteMsgId,
-        mentions: input.mentions,
-        aiWatermark: true,
-      });
+      const allSentMsgIds: string[] = [];
+      const outputParts: string[] = [];
+      const sentTypes: string[] = [];
+      let resolvedMentions: LarkMention[] = [];
+      let sendOk = true;
+      let forwardedOk = false;
+      let failureOutput = "";
+      let textToSend = rawText;
 
-      if (sendRes.ok) {
+      if (cleanForwardMsgIds.length > 0) {
+        const fwdRes = await forwardMessagesFn(paths, settings.region, {
+          chatId: input.chatId,
+          msgIds: cleanForwardMsgIds,
+          merge: forwardMerge,
+        });
+        if (fwdRes.ok) {
+          forwardedOk = true;
+          const ids = fwdRes.msgIds && fwdRes.msgIds.length > 0 ? fwdRes.msgIds : fwdRes.msgId ? [fwdRes.msgId] : [];
+          allSentMsgIds.push(...ids);
+          if (fwdRes.output) outputParts.push(fwdRes.output);
+          sentTypes.push(forwardMerge ? "forward_merge" : "forward");
+        } else {
+          sendOk = false;
+          failureOutput = fwdRes.output || "forward failed";
+        }
+      }
+
+      if (sendOk && (hasText || normalizedImages.length > 0 || normalizedFiles.length > 0)) {
+        const sig = settings.outboundSendSignature.trim();
+        const trimmed = rawText.trimEnd();
+        textToSend = hasText
+          ? sig && !trimmed.endsWith(sig)
+            ? `${trimmed}\n\n${sig}`
+            : rawText
+          : "";
+        const sendRes = await sendReplyFn(paths, settings.region, {
+          chatId: input.chatId,
+          text: textToSend,
+          ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
+          ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+          ...(normalizedFiles.length > 0 ? { files: normalizedFiles } : {}),
+          ...(agent?.cwd ? { cwd: agent.cwd } : {}),
+          replyMode: effectiveReplyMode,
+          anchor: effectiveReplyMode === "thread" ? (effectiveAnchor || undefined) : undefined,
+          quoteMsgId: effectiveQuoteMsgId,
+          mentions: input.mentions,
+          aiWatermark: hasText,
+        });
+        resolvedMentions = sendRes.resolvedMentions ?? [];
+        if (sendRes.ok) {
+          const ids = sendRes.msgIds && sendRes.msgIds.length > 0 ? sendRes.msgIds : sendRes.msgId ? [sendRes.msgId] : [];
+          allSentMsgIds.push(...ids);
+          if (sendRes.output) outputParts.push(sendRes.output);
+          if (hasText) sentTypes.push(input.markdown === false ? "text" : "markdown");
+          if (normalizedImages.length > 0) sentTypes.push("image");
+          if (normalizedFiles.length > 0) sentTypes.push("file");
+        } else {
+          sendOk = false;
+          failureOutput = sendRes.output || "send failed";
+        }
+      }
+
+      const uniqueSentMsgIds = [...new Set(allSentMsgIds.filter(Boolean))];
+      const primaryMsgId = uniqueSentMsgIds[0] ?? "";
+      const combinedOutput = outputParts.join("\n");
+
+      if (sendOk) {
         const sent = deps.store.markSent(draft.id, {
-          draftText: textToSend,
-          sentResult: `${sendReason}${sendRes.output ? ` · ${sendRes.output}` : ""}`,
+          draftText: hasText ? textToSend : "",
+          sentResult: `${sendReason}${combinedOutput ? ` · ${combinedOutput}` : ""}`,
           autoReplied: true,
         });
         let inquiryId: string | null = null;
@@ -1665,13 +1856,13 @@ export function createLarkAgentTools(deps: {
         });
         if (input.trackReply && deps.inquiryStore) {
           const targetUserIds = [
-            ...(sendRes.resolvedMentions ?? []).map((m) => m.userId),
+            ...resolvedMentions.map((m) => m.userId),
             ...(input.mentions ?? []).map((m) => m.userId ?? ""),
           ];
           const targetNames = [
-            ...(sendRes.resolvedMentions ?? []).map((m) => m.name),
+            ...resolvedMentions.map((m) => m.name),
             ...(input.mentions ?? []).map((m) => m.name),
-            ...extractInlineAtMentionNames(input.text),
+            ...extractInlineAtMentionNames(rawText),
           ];
           const inq = deps.inquiryStore.register({
             originAgentId: agent.id,
@@ -1679,8 +1870,9 @@ export function createLarkAgentTools(deps: {
             chatName,
             chatType,
             anchor: effectiveAnchor,
-            sentMsgId: sendRes.msgId,
-            questionText: input.text,
+            sentMsgId: primaryMsgId,
+            sentMsgIds: uniqueSentMsgIds,
+            questionText: summaryText,
             topicText: input.reason.trim() || undefined,
             targetUserIds,
             targetNames,
@@ -1695,13 +1887,13 @@ export function createLarkAgentTools(deps: {
           agentId: agent.id,
           chatId: input.chatId,
           chatName,
-          topic: input.reason.trim() || input.text.slice(0, 120),
+          topic: input.reason.trim() || summaryText.slice(0, 120),
           trackReply: input.trackReply,
         });
         await deps.server.notifications
           .send({
             title: `已代发飞书消息：${chatName}`,
-            body: input.text.slice(0, 180),
+            body: summaryText.slice(0, 180),
             key: `lark-ask-${draft.id}-v${sent?.version ?? draft.version}`,
             open: { type: "screen", screenId: "inbox", params: { draftId: draft.id, tab: "sent" } },
             data: { kind: "draft", draftId: draft.id, tab: "sent" },
@@ -1713,14 +1905,20 @@ export function createLarkAgentTools(deps: {
           : strictReplyMatch
             ? "已开启精准回复追踪（因该群已绑定其他工作区，仅当对方引用本条消息或在同一话题下回复时回流到当前会话，避免抢占该群原有工作区的日常消息）。"
             : "已开启回复追踪，对方回复后会自动回流到当前会话。";
+        const msgIdLabel =
+          uniqueSentMsgIds.length > 1
+            ? `msg_ids=${uniqueSentMsgIds.join(",")}`
+            : `msg_id=${primaryMsgId || "?"}`;
 
         return {
-          text: `已发送飞书消息到「${chatName}」（${sendReason}，msg_id=${sendRes.msgId || "?"}）。${trackingText}`,
+          text: `已发送飞书消息到「${chatName}」（${sendReason}，${msgIdLabel}）。${trackingText}`,
           structuredContent: {
             status: "sent",
             chatId: input.chatId,
             chatName,
-            msgId: sendRes.msgId || null,
+            msgId: primaryMsgId || null,
+            msgIds: uniqueSentMsgIds,
+            sentTypes,
             inquiryId,
             trackingReplies: input.trackReply,
             replyMatchMode: strictReplyMatch ? "strict" : "normal",
@@ -1729,12 +1927,16 @@ export function createLarkAgentTools(deps: {
         };
       }
 
-      deps.store.markFailed(draft.id, `外发失败，已退回人工确认: ${sendRes.output}`);
+      if (forwardedOk) {
+        draft.forwardMsgIds = undefined;
+        draft.forwardMerge = undefined;
+      }
+      deps.store.markFailed(draft.id, `外发失败，已退回人工确认: ${failureOutput}`);
 
       await deps.server.notifications
         .send({
           title: `外发飞书消息失败（待重试）：${chatName}`,
-          body: (sendRes.output || input.text).slice(0, 200),
+          body: (failureOutput || summaryText).slice(0, 200),
           key: `lark-ask-failed-${draft.id}-v${draft.version}`,
           open: { type: "screen", screenId: "inbox", params: { draftId: draft.id, tab: "pending" } },
           data: { kind: "draft", draftId: draft.id, tab: "pending" },
@@ -1742,12 +1944,13 @@ export function createLarkAgentTools(deps: {
         .catch(() => {});
 
       return {
-        text: `发送飞书消息到「${chatName}」失败（${sendRes.output || "未知错误"}），已保留在「飞书收件箱」等待重试或手动处理。`,
+        text: `发送飞书消息到「${chatName}」失败（${failureOutput || "未知错误"}），已保留在「飞书收件箱」等待重试或手动处理。`,
         structuredContent: {
           status: "failed",
           chatId: input.chatId,
           chatName,
-          reason: sendRes.output || "send failed",
+          reason: failureOutput || "send failed",
+          msgIds: uniqueSentMsgIds,
           trackingReplies: input.trackReply,
           draftId: draft.id,
         },

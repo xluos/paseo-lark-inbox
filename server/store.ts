@@ -44,6 +44,11 @@ export interface UpsertDraftInput {
   replyMode: ReplyMode;
   messages: IncomingMessage[];
   draftText: string;
+  markdown?: boolean;
+  images?: string[];
+  files?: string[];
+  forwardMsgIds?: string[];
+  forwardMerge?: boolean;
   reasoning: string;
   suggestedAction: SuggestedAction;
   reactionType?: LarkReactionType;
@@ -606,6 +611,12 @@ export class DraftStore {
       existing.replyMode = input.replyMode;
       existing.messages = mergedMessages.slice(-20);
       existing.draftText = input.draftText;
+      existing.markdown = input.markdown;
+      existing.images = input.images && input.images.length > 0 ? [...input.images] : undefined;
+      existing.files = input.files && input.files.length > 0 ? [...input.files] : undefined;
+      existing.forwardMsgIds =
+        input.forwardMsgIds && input.forwardMsgIds.length > 0 ? [...input.forwardMsgIds] : undefined;
+      existing.forwardMerge = input.forwardMerge;
       existing.reasoning = input.reasoning;
       existing.suggestedAction = input.suggestedAction;
       existing.reactionType = input.reactionType;
@@ -636,6 +647,13 @@ export class DraftStore {
       replyMode: input.replyMode,
       messages: input.messages.slice(-20),
       draftText: input.draftText,
+      ...(input.markdown !== undefined ? { markdown: input.markdown } : {}),
+      ...(input.images && input.images.length > 0 ? { images: [...input.images] } : {}),
+      ...(input.files && input.files.length > 0 ? { files: [...input.files] } : {}),
+      ...(input.forwardMsgIds && input.forwardMsgIds.length > 0
+        ? { forwardMsgIds: [...input.forwardMsgIds] }
+        : {}),
+      ...(input.forwardMerge !== undefined ? { forwardMerge: input.forwardMerge } : {}),
       reasoning: input.reasoning,
       suggestedAction: input.suggestedAction,
       reactionType: input.reactionType,

@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { AI_REPLY_WATERMARK, type ChatType, type ReplyMode } from "../shared/contracts";
 import { extractCardTextFromJsonCard } from "./card-text";
 import {
@@ -10,7 +11,7 @@ import {
   upsertCachedChats,
   upsertCachedSenders,
 } from "./entity-labels";
-import type { ResolvedPaths } from "./paths";
+import { expandHome, type ResolvedPaths } from "./paths";
 import { resolveMentionUsersByNames, type QuotedMessageSummary } from "./sqlite-reader";
 
 export interface CommandOutput {
@@ -374,9 +375,75 @@ export async function resolveInlineMentionsForSend(
   return merged;
 }
 
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+export function parseSentMsgIds(output: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const match of (output || "").matchAll(/msg_id=([A-Za-z0-9_-]+)/g)) {
+    const id = match[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 export function parseSentMsgId(output: string): string {
-  const match = (output || "").match(/msg_id=([A-Za-z0-9_-]+)/);
-  return match ? match[1] : "";
+  return parseSentMsgIds(output)[0] ?? "";
+}
+
+export function normalizeAttachmentPath(rawPath: string, cwd?: string): string {
+  const trimmed = (rawPath || "").trim();
+  if (!trimmed) return "";
+  let unwrapped = trimmed;
+  if (unwrapped.startsWith("file://")) {
+    try {
+      unwrapped = fileURLToPath(unwrapped);
+    } catch {
+      unwrapped = unwrapped.replace(/^file:\/\//, "");
+    }
+  }
+  const expanded = expandHome(unwrapped);
+  if (path.isAbsolute(expanded)) return expanded;
+  const baseDir = cwd?.trim() ? expandHome(cwd.trim()) : "";
+  return baseDir ? path.resolve(baseDir, expanded) : path.resolve(expanded);
+}
+
+export function normalizeAttachmentPaths(rawPaths?: string[], cwd?: string): string[] {
+  if (!rawPaths || rawPaths.length === 0) return [];
+  const out: string[] = [];
+  for (const item of rawPaths) {
+    const resolved = normalizeAttachmentPath(item, cwd);
+    if (resolved) out.push(resolved);
+  }
+  return out;
+}
+
+function validateAttachmentFiles(filePaths: string[], kind: "image" | "file"): string | null {
+  const label = kind === "image" ? "图片文件" : "文件";
+  for (const filePath of filePaths) {
+    if (!existsSync(filePath)) {
+      return `${label}不存在: ${filePath}`;
+    }
+    let st;
+    try {
+      st = statSync(filePath);
+    } catch (err) {
+      return `无法读取${label}信息 (${filePath}): ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (!st.isFile()) {
+      return `${label}不是有效文件: ${filePath}`;
+    }
+    if (st.size <= 0) {
+      return `${label}为空无法发送: ${filePath}`;
+    }
+    if (st.size > MAX_UPLOAD_BYTES) {
+      return `${label}超过 100MB 上限: ${filePath}`;
+    }
+  }
+  return null;
 }
 
 export function appendAiReplyWatermark(text: string): string {
@@ -390,14 +457,54 @@ export async function sendLarkReply(
   input: {
     chatId: string;
     text: string;
+    markdown?: boolean;
+    images?: string[];
+    files?: string[];
+    cwd?: string;
     replyMode: ReplyMode;
     anchor?: string;
     quoteMsgId?: string;
     mentions?: LarkMentionInput[];
     aiWatermark?: boolean;
   },
-): Promise<{ ok: boolean; output: string; msgId: string; resolvedMentions?: LarkMention[] }> {
-  const args = ["-m", "larkx.cli", "send", input.chatId, "-m", "-"];
+): Promise<{
+  ok: boolean;
+  output: string;
+  msgId: string;
+  msgIds?: string[];
+  resolvedMentions?: LarkMention[];
+}> {
+  const normalizedImages = normalizeAttachmentPaths(input.images, input.cwd);
+  const normalizedFiles = normalizeAttachmentPaths(input.files, input.cwd);
+  const rawText = input.text ?? "";
+  const hasText = rawText.trim().length > 0;
+
+  if (!hasText && normalizedImages.length === 0 && normalizedFiles.length === 0) {
+    return {
+      ok: false,
+      output: "没有要发送的内容（正文、图片、文件均为空）",
+      msgId: "",
+      msgIds: [],
+    };
+  }
+
+  const imageErr = validateAttachmentFiles(normalizedImages, "image");
+  if (imageErr) {
+    return { ok: false, output: imageErr, msgId: "", msgIds: [] };
+  }
+  const fileErr = validateAttachmentFiles(normalizedFiles, "file");
+  if (fileErr) {
+    return { ok: false, output: fileErr, msgId: "", msgIds: [] };
+  }
+
+  const args = ["-m", "larkx.cli", "send", input.chatId];
+  const useMarkdown = input.markdown ?? true;
+  if (hasText) {
+    if (useMarkdown) {
+      args.push("-m");
+    }
+    args.push("-");
+  }
 
   if (input.replyMode === "thread" && input.anchor) {
     args.push("--root", input.anchor);
@@ -405,42 +512,56 @@ export async function sendLarkReply(
     args.push("--quote", input.quoteMsgId);
   }
 
-  let finalText = input.text;
-  const resolvedMentions = await resolveInlineMentionsForSend(
-    paths,
-    region,
-    input.chatId,
-    finalText,
-    input.mentions ?? [],
-  );
-  const missingPrefixes: string[] = [];
-  const seenPrefixNames = new Set<string>();
-  const ensurePrefix = (name: string) => {
-    if (!name || seenPrefixNames.has(name) || finalText.includes(`@${name}`)) return;
-    seenPrefixNames.add(name);
-    missingPrefixes.push(`@${name}`);
-  };
-  for (const m of resolvedMentions) {
-    const uid = m.userId.trim();
-    const name = m.name.trim();
-    args.push("--mention", `${uid}:${name}`);
-    ensurePrefix(name);
+  let finalText = rawText;
+  let resolvedMentions: LarkMention[] = [];
+  if (hasText) {
+    resolvedMentions = await resolveInlineMentionsForSend(
+      paths,
+      region,
+      input.chatId,
+      finalText,
+      input.mentions ?? [],
+    );
+    const missingPrefixes: string[] = [];
+    const seenPrefixNames = new Set<string>();
+    const ensurePrefix = (name: string) => {
+      if (!name || seenPrefixNames.has(name) || finalText.includes(`@${name}`)) return;
+      seenPrefixNames.add(name);
+      missingPrefixes.push(`@${name}`);
+    };
+    for (const m of resolvedMentions) {
+      const uid = m.userId.trim();
+      const name = m.name.trim();
+      args.push("--mention", `${uid}:${name}`);
+      ensurePrefix(name);
+    }
+    for (const m of input.mentions ?? []) {
+      const name = (m.name ?? "").trim().replace(/^@+/, "").trim();
+      ensurePrefix(name);
+    }
+    if (missingPrefixes.length > 0) {
+      finalText = `${missingPrefixes.join(" ")} ${finalText}`;
+    }
+    if (input.aiWatermark) {
+      finalText = appendAiReplyWatermark(finalText);
+    }
   }
-  for (const m of input.mentions ?? []) {
-    const name = (m.name ?? "").trim().replace(/^@+/, "").trim();
-    ensurePrefix(name);
+
+  for (const imgPath of normalizedImages) {
+    args.push("--image", imgPath);
   }
-  if (missingPrefixes.length > 0) {
-    finalText = `${missingPrefixes.join(" ")} ${finalText}`;
+  for (const filePath of normalizedFiles) {
+    args.push("--file", filePath);
   }
-  if (input.aiWatermark) {
-    finalText = appendAiReplyWatermark(finalText);
-  }
+
+  const attachmentCount = normalizedImages.length + normalizedFiles.length;
+  const timeoutMs =
+    attachmentCount > 0 ? Math.min(180_000, 60_000 + attachmentCount * 30_000) : 30_000;
 
   const res = await runProcess(paths.pythonBin, args, {
     cwd: paths.larkxDir,
-    stdinText: finalText,
-    timeoutMs: 30_000,
+    stdinText: hasText ? finalText : undefined,
+    timeoutMs,
     env: {
       LARKX_HOME: paths.larkxHome,
       LARKX_REGION: region,
@@ -450,13 +571,60 @@ export async function sendLarkReply(
 
   if (res.code === 0) {
     const out = res.stdout || "OK";
-    return { ok: true, output: out, msgId: parseSentMsgId(out), resolvedMentions };
+    const msgIds = parseSentMsgIds(out);
+    return { ok: true, output: out, msgId: msgIds[0] ?? "", msgIds, resolvedMentions };
   }
   return {
     ok: false,
-    output: res.stdout || res.stderr || `lark send exited with code ${res.code}`,
+    output:
+      [res.stdout, res.stderr].filter(Boolean).join("\n") ||
+      `lark send exited with code ${res.code}`,
     msgId: "",
+    msgIds: [],
     resolvedMentions,
+  };
+}
+
+export async function forwardLarkMessages(
+  paths: ResolvedPaths,
+  region: string,
+  input: {
+    chatId: string;
+    msgIds: string[];
+    merge?: boolean;
+  },
+): Promise<{ ok: boolean; output: string; msgId: string; msgIds?: string[] }> {
+  const cleanMsgIds = [
+    ...new Set((input.msgIds ?? []).map((id) => (id ?? "").trim()).filter(Boolean)),
+  ];
+  if (cleanMsgIds.length === 0) {
+    return { ok: false, output: "missing forwardMsgIds", msgId: "", msgIds: [] };
+  }
+  const args = ["-m", "larkx.cli", "forward", ...cleanMsgIds, "--to", input.chatId];
+  if (input.merge) {
+    args.push("--merge");
+  }
+  const res = await runProcess(paths.pythonBin, args, {
+    cwd: paths.larkxDir,
+    timeoutMs: 30_000,
+    env: {
+      LARKX_HOME: paths.larkxHome,
+      LARKX_REGION: region,
+      LARKX_AGENT: "1",
+    },
+  });
+  if (res.code === 0) {
+    const out = res.stdout || "OK";
+    const sentIds = parseSentMsgIds(out);
+    return { ok: true, output: out, msgId: sentIds[0] ?? "", msgIds: sentIds };
+  }
+  return {
+    ok: false,
+    output:
+      [res.stdout, res.stderr].filter(Boolean).join("\n") ||
+      `lark forward exited with code ${res.code}`,
+    msgId: "",
+    msgIds: [],
   };
 }
 

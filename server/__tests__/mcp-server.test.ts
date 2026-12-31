@@ -173,8 +173,26 @@ describe("mcp-server.mjs stdio bridge", () => {
           params: { name: "lark_read_messages", arguments: { chatId: "7001", afterMsgId: "1001" } },
         })}\n`,
       );
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "lark_ask_chat",
+            arguments: {
+              chatId: "7001",
+              markdown: false,
+              images: ["/tmp/shot.png"],
+              files: ["/tmp/report.pdf"],
+              forwardMsgIds: ["m1"],
+              forwardMerge: true,
+            },
+          },
+        })}\n`,
+      );
 
-      await waitForCount(3);
+      await waitForCount(4);
       child.stdin.end();
       await new Promise<void>((resolve) => child.on("exit", () => resolve()));
 
@@ -182,7 +200,9 @@ describe("mcp-server.mjs stdio bridge", () => {
       assert.equal(initResult.serverInfo.name, "paseo-lark");
       assert.ok(initResult.instructions.includes("lark_read_messages"));
 
-      const listResult = responses[1].result as { tools: Array<{ name: string }> };
+      const listResult = responses[1].result as {
+        tools: Array<{ name: string; inputSchema: { required?: string[]; properties?: Record<string, unknown> } }>;
+      };
       assert.deepEqual(
         listResult.tools.map((t) => t.name),
         [
@@ -193,12 +213,28 @@ describe("mcp-server.mjs stdio bridge", () => {
           "lark_ask_chat",
         ],
       );
+      const askToolSchema = listResult.tools.find((t) => t.name === "lark_ask_chat")!.inputSchema;
+      assert.deepEqual(askToolSchema.required, ["chatId"]);
+      assert.ok(askToolSchema.properties?.images);
+      assert.ok(askToolSchema.properties?.files);
+      assert.ok(askToolSchema.properties?.markdown);
+      assert.ok(askToolSchema.properties?.forwardMsgIds);
+      assert.ok(askToolSchema.properties?.forwardMerge);
 
       const callResult = responses[2].result as { content: Array<{ text: string }> };
       assert.equal(callResult.content[0].text, "mock-ok:read_messages");
       assert.equal(receivedPayloads[0].action, "read_messages");
       assert.equal(receivedPayloads[0].chatId, "7001");
       assert.equal(receivedPayloads[0].afterMsgId, "1001");
+
+      const askCallResult = responses[3].result as { content: Array<{ text: string }> };
+      assert.equal(askCallResult.content[0].text, "mock-ok:ask_chat");
+      assert.equal(receivedPayloads[1].action, "ask_chat");
+      assert.equal(receivedPayloads[1].markdown, false);
+      assert.deepEqual(receivedPayloads[1].images, ["/tmp/shot.png"]);
+      assert.deepEqual(receivedPayloads[1].files, ["/tmp/report.pdf"]);
+      assert.deepEqual(receivedPayloads[1].forwardMsgIds, ["m1"]);
+      assert.equal(receivedPayloads[1].forwardMerge, true);
     } finally {
       await new Promise<void>((resolve) => mockIpc.close(() => resolve()));
     }

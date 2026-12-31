@@ -333,8 +333,15 @@ export function ChatPane({
     return [];
   }, [activeDraft, displayMessages]);
 
+  const activeHasAttachments = Boolean(
+    activeDraft &&
+      ((activeDraft.images && activeDraft.images.length > 0) ||
+        (activeDraft.files && activeDraft.files.length > 0) ||
+        (activeDraft.forwardMsgIds && activeDraft.forwardMsgIds.length > 0)),
+  );
+
   const handleSend = async () => {
-    if (!activeDraft || !draftText.trim() || busy) return;
+    if (!activeDraft || (!draftText.trim() && !activeHasAttachments) || busy) return;
     setBusy(true);
     try {
       await onApprove(activeDraft.id, draftText.trim(), replyMode, mentionSender);
@@ -1340,6 +1347,26 @@ export function ChatPane({
                 ) : null}
               </View>
 
+              {activeHasAttachments ? (
+                <View style={styles.reasoningBox}>
+                  <Text style={styles.reasoningText}>
+                    {[
+                      activeDraft.images && activeDraft.images.length > 0
+                        ? `附图(${activeDraft.images.length})：${activeDraft.images.map((p) => p.split("/").pop() || p).join("、")}`
+                        : "",
+                      activeDraft.files && activeDraft.files.length > 0
+                        ? `文件(${activeDraft.files.length})：${activeDraft.files.map((p) => p.split("/").pop() || p).join("、")}`
+                        : "",
+                      activeDraft.forwardMsgIds && activeDraft.forwardMsgIds.length > 0
+                        ? `${activeDraft.forwardMerge ? "合并转发" : "转发"}(${activeDraft.forwardMsgIds.length})：${activeDraft.forwardMsgIds.join(", ")}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+                </View>
+              ) : null}
+
               <TextInput
                 multiline
                 value={draftText}
@@ -1347,7 +1374,9 @@ export function ChatPane({
                 placeholder={
                   activeDraft.suggestedAction === "ignore"
                     ? "AI 建议忽略；如需亲自回复，可直接在此输入内容..."
-                    : "编辑回复草稿..."
+                    : activeHasAttachments
+                      ? "可选：补充附言文字（留空则仅发送上方附件/转发）..."
+                      : "编辑回复草稿..."
                 }
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={styles.draftInput}
@@ -1392,8 +1421,11 @@ export function ChatPane({
                 <View style={styles.actionGroup}>
                   <Pressable
                     onPress={() => void handleSend()}
-                    disabled={busy || !draftText.trim()}
-                    style={[styles.primaryBtn, (busy || !draftText.trim()) && { opacity: 0.5 }]}
+                    disabled={busy || (!draftText.trim() && !activeHasAttachments)}
+                    style={[
+                      styles.primaryBtn,
+                      (busy || (!draftText.trim() && !activeHasAttachments)) && { opacity: 0.5 },
+                    ]}
                   >
                     <Icon name="Send" size={14} color="#FFFFFF" />
                     <Text style={styles.primaryBtnText}>{busy ? "发送中..." : "确认发送"}</Text>

@@ -55,6 +55,7 @@ import { OutboundInquiryStore } from "./server/inquiries";
 import {
   addLarkReaction,
   checkLarkAuthOnline,
+  forwardLarkMessages,
   parseLarkOnlineSearchOutput,
   pullSelfReactionsForMessages,
   queryChatMetaBatch,
@@ -113,6 +114,7 @@ import {
   collectGroupMentions,
   createLarkAgentTools,
   ExternalTurnGuard,
+  formatOutboundContentSummary,
   GENERAL_LARK_TOOL_NAMES,
   resolveChatsBoundToAgent,
   SAFE_LARK_TOOL_NAMES,
@@ -2237,6 +2239,13 @@ export default function contribute(server: PluginServerContext) {
     if (!existing) {
       return { ok: false, draft: null, error: "草稿不存在或已被删除" };
     }
+    const hasText = draftText.trim().length > 0;
+    const images = existing.images ?? [];
+    const files = existing.files ?? [];
+    const forwardMsgIds = existing.forwardMsgIds ?? [];
+    if (!hasText && images.length === 0 && files.length === 0 && forwardMsgIds.length === 0) {
+      return { ok: false, draft: existing, error: "消息正文与附件不能同时为空" };
+    }
     const paths = resolvePaths(settings);
     const requestedMode = replyMode ?? existing.replyMode;
     const finalMode = resolveEffectiveReplyMode({
@@ -2249,24 +2258,52 @@ export default function contribute(server: PluginServerContext) {
     const shouldMention = mentionSender ?? settings.mentionSenderInGroup;
     const acct = readLocalAccountInfo(paths, settings.region);
     const mentions = shouldMention ? collectGroupMentions(existing, acct.userId) : [];
-    const sendRes = await sendLarkReply(paths, settings.region, {
-      chatId: existing.chatId,
-      text: draftText,
-      replyMode: finalMode,
-      anchor: finalMode === "thread" ? (existing.anchor || undefined) : undefined,
-      quoteMsgId: existing.latestMsgId || (finalMode === "quote" ? existing.anchor : "") || undefined,
-      mentions,
-    });
 
-    if (!sendRes.ok) {
-      const failed = store.markFailed(id, sendRes.output);
-      return { ok: false, draft: failed, error: sendRes.output };
+    const allSentMsgIds: string[] = [];
+    const outputParts: string[] = [];
+
+    if (forwardMsgIds.length > 0) {
+      const fwdRes = await forwardLarkMessages(paths, settings.region, {
+        chatId: existing.chatId,
+        msgIds: forwardMsgIds,
+        merge: Boolean(existing.forwardMerge),
+      });
+      if (!fwdRes.ok) {
+        const failed = store.markFailed(id, fwdRes.output);
+        return { ok: false, draft: failed, error: fwdRes.output };
+      }
+      const ids = fwdRes.msgIds && fwdRes.msgIds.length > 0 ? fwdRes.msgIds : fwdRes.msgId ? [fwdRes.msgId] : [];
+      allSentMsgIds.push(...ids);
+      if (fwdRes.output) outputParts.push(fwdRes.output);
     }
 
+    if (hasText || images.length > 0 || files.length > 0) {
+      const sendRes = await sendLarkReply(paths, settings.region, {
+        chatId: existing.chatId,
+        text: draftText,
+        ...(existing.markdown !== undefined ? { markdown: existing.markdown } : {}),
+        ...(images.length > 0 ? { images } : {}),
+        ...(files.length > 0 ? { files } : {}),
+        replyMode: finalMode,
+        anchor: finalMode === "thread" ? (existing.anchor || undefined) : undefined,
+        quoteMsgId: existing.latestMsgId || (finalMode === "quote" ? existing.anchor : "") || undefined,
+        mentions,
+      });
+
+      if (!sendRes.ok) {
+        const failed = store.markFailed(id, sendRes.output);
+        return { ok: false, draft: failed, error: sendRes.output };
+      }
+      const ids = sendRes.msgIds && sendRes.msgIds.length > 0 ? sendRes.msgIds : sendRes.msgId ? [sendRes.msgId] : [];
+      allSentMsgIds.push(...ids);
+      if (sendRes.output) outputParts.push(sendRes.output);
+    }
+
+    const uniqueSentMsgIds = [...new Set(allSentMsgIds.filter(Boolean))];
     const updated = store.markSent(id, {
       draftText,
       replyMode: finalMode,
-      sentResult: sendRes.output,
+      sentResult: outputParts.join("\n") || "OK",
       autoReplied: false,
     });
     if (existing.isOutboundInquiry && existing.originAgentId) {
@@ -2276,8 +2313,15 @@ export default function contribute(server: PluginServerContext) {
         chatName: existing.chatName,
         chatType: existing.chatType,
         anchor: existing.anchor,
-        sentMsgId: sendRes.msgId,
-        questionText: draftText,
+        sentMsgId: uniqueSentMsgIds[0] ?? "",
+        sentMsgIds: uniqueSentMsgIds,
+        questionText: formatOutboundContentSummary({
+          text: draftText,
+          images,
+          files,
+          forwardMsgIds,
+          forwardMerge: existing.forwardMerge,
+        }),
         draftId: existing.id,
       });
     }
@@ -2890,7 +2934,16 @@ export default function contribute(server: PluginServerContext) {
                 "lark_ask_chat",
                 {
                   chatId: payload.chatId,
-                  text: payload.text,
+                  ...(payload.text !== undefined ? { text: payload.text } : {}),
+                  ...(payload.markdown !== undefined ? { markdown: payload.markdown } : {}),
+                  ...(payload.images !== undefined ? { images: payload.images } : {}),
+                  ...(payload.files !== undefined ? { files: payload.files } : {}),
+                  ...(payload.forwardMsgIds !== undefined
+                    ? { forwardMsgIds: payload.forwardMsgIds }
+                    : {}),
+                  ...(payload.forwardMerge !== undefined
+                    ? { forwardMerge: payload.forwardMerge }
+                    : {}),
                   ...(payload.chatName !== undefined ? { chatName: payload.chatName } : {}),
                   ...(payload.chatType !== undefined ? { chatType: payload.chatType } : {}),
                   ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),

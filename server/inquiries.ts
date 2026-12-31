@@ -19,6 +19,7 @@ export interface OutboundInquiry {
   chatType: ChatType;
   anchor: string;
   sentMsgId: string;
+  sentMsgIds?: string[];
   questionText: string;
   topicText?: string;
   targetUserIds?: string[];
@@ -33,9 +34,24 @@ export interface OutboundInquiry {
 }
 
 function retainQuotes(current: OutboundInquiry, previous: OutboundInquiry, now: number): void {
+  const prevMsgIds = [
+    ...(previous.sentMsgId ? [previous.sentMsgId] : []),
+    ...(previous.sentMsgIds ?? []),
+  ].filter(Boolean);
+  const uniquePrevMsgIds = [...new Set(prevMsgIds)];
+  const prevQuoteEntries =
+    uniquePrevMsgIds.length > 0
+      ? uniquePrevMsgIds.map((id) => ({
+          sentMsgId: id,
+          anchor: previous.anchor,
+          expiresAt: previous.expiresAt,
+        }))
+      : previous.anchor
+        ? [{ sentMsgId: "", anchor: previous.anchor, expiresAt: previous.expiresAt }]
+        : [];
   const quotes = [
     ...(current.previousQuotes ?? []),
-    { sentMsgId: previous.sentMsgId, anchor: previous.anchor, expiresAt: previous.expiresAt },
+    ...prevQuoteEntries,
     ...(previous.previousQuotes ?? []),
   ].filter((quote) => quote.expiresAt > now && (quote.sentMsgId || quote.anchor));
   current.previousQuotes = quotes.slice(0, MAX_STORED_INQUIRIES);
@@ -48,6 +64,7 @@ export interface RegisterInquiryInput {
   chatType: ChatType;
   anchor?: string;
   sentMsgId?: string;
+  sentMsgIds?: string[];
   questionText: string;
   topicText?: string;
   targetUserIds?: string[];
@@ -389,6 +406,11 @@ export class OutboundInquiryStore {
     const targetUserIds = normalizeStringList(input.targetUserIds).filter((id) => /^\d+$/.test(id));
     const targetNames = normalizeStringList(input.targetNames);
     const topicText = input.topicText?.trim().slice(0, 300) || "";
+    const allSentMsgIds = normalizeStringList([
+      ...(input.sentMsgId ? [input.sentMsgId] : []),
+      ...(input.sentMsgIds ?? []),
+    ]);
+    const primarySentMsgId = allSentMsgIds[0] ?? "";
     const record: OutboundInquiry = {
       id: randomUUID(),
       originAgentId: input.originAgentId.trim(),
@@ -396,7 +418,8 @@ export class OutboundInquiryStore {
       chatName: input.chatName.trim() || input.chatId.trim(),
       chatType: input.chatType,
       anchor: input.anchor?.trim() ?? "",
-      sentMsgId: input.sentMsgId?.trim() ?? "",
+      sentMsgId: primarySentMsgId,
+      ...(allSentMsgIds.length > 1 ? { sentMsgIds: allSentMsgIds } : {}),
       questionText: input.questionText.trim().slice(0, 600),
       ...(topicText ? { topicText } : {}),
       ...(targetUserIds.length > 0 ? { targetUserIds } : {}),
@@ -515,6 +538,7 @@ export class OutboundInquiryStore {
       .filter(
         (inq) =>
           inq.sentMsgId === msgId ||
+          Boolean(inq.sentMsgIds?.includes(msgId)) ||
           Boolean(
             inq.previousQuotes?.some((quote) => quote.expiresAt > nowMs && quote.sentMsgId === msgId),
           ),
@@ -561,10 +585,17 @@ export class OutboundInquiryStore {
       .sort((a, b) => b.createdAt - a.createdAt);
     if (candidates.length === 0) return null;
 
-    // 1. Direct quote reply or thread reply to our exact sent message / topic anchor
-    const matchesQuote = ({ sentMsgId, anchor }: Pick<OutboundInquiry, "sentMsgId" | "anchor">) =>
-      (sentMsgId && [msg.parentId, msg.rootId, msg.anchor].includes(sentMsgId)) ||
-      (anchor && (msg.anchor === anchor || msg.rootId === anchor));
+    // 1. Direct quote reply or thread reply to our exact sent message(s) / topic anchor
+    const matchesQuote = ({
+      sentMsgId,
+      sentMsgIds,
+      anchor,
+    }: Pick<OutboundInquiry, "sentMsgId" | "sentMsgIds" | "anchor">) => {
+      const refs = [msg.parentId, msg.rootId, msg.anchor];
+      if (sentMsgId && refs.includes(sentMsgId)) return true;
+      if (sentMsgIds && sentMsgIds.some((id) => id && refs.includes(id))) return true;
+      return Boolean(anchor && (msg.anchor === anchor || msg.rootId === anchor));
+    };
     for (const inq of candidates) {
       if (matchesQuote(inq)) return inq;
     }
